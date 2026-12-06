@@ -128,6 +128,13 @@ func (a *App) runAuth(ctx context.Context, args []string) error {
 
 	a.Logger.Info("开始登录", zap.String("account", *accountName), zap.String("mode", string(mode)))
 
+	// 与 serve 共用同一 session 锁：登录进程也不能和正在运行的服务抢同一 auth key。
+	lock, err := tgclient.AcquireSessionLock(acc.SessionPath())
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
 	waiter := tgclient.NewFloodWaiter(a.Logger)
 	err = waiter.Run(ctx, func(ctx context.Context) error {
 		return acc.Client().Run(ctx, func(ctx context.Context) error {

@@ -562,6 +562,15 @@ tgmcp serve --http --port 8093 --token ваш_случайный_длинный_
 
 <a id="tools"></a>
 
+## Исправления по полевому отчёту v1.4.7
+
+- **Добавлен `chat set_about`**: `chat {"action":"set_about","chat":"<ID или @username>","about":"новое описание"}` использует `messages.editChatAbout`, работает для базовых групп, супергрупп и каналов; после изменения инструмент перечитывает и возвращает обновлённые данные `chat`.
+- **Исправлена пагинация peer-ов**: `findInDialogs` теперь страничит по `offsetDate + offsetID + offsetPeer`, используя реальную дату TopMessage, и больше не останавливается на первой странице. Полные `InputPeer` (с `access_hash`) из `getDialogs` кэшируются в `chat list` / `chat resolve`, поэтому `message history` / `chat info` / `media download` используют их напрямую.
+- **Скачивание медиа по типу чата**: супергруппы/каналы — `channels.getMessages`, базовые группы/личные чаты — `messages.getMessages`.
+- **Эксклюзивная блокировка session**: только один процесс tgmcp может подключаться с данным `session.json`; второй процесс сразу завершается с понятной ошибкой «session уже используется другим процессом», предотвращая тихое отключение по AUTH_KEY_DUPLICATED. При возникновении этой ошибки в рантайме она пишется в лог с уровнем error и вероятной причиной.
+- **Результаты поиска с принадлежностью к чату**: `message search` теперь возвращает `chat_id` / `chat_title`.
+- Также: версия в `system` совпадает с бинарником, `sticker set_info` автоматически подставляет `access_hash` по `set_id`, страница QR показывает реальный обратный отсчёт и кнопку повторной генерации, а `search_sets` при пустом публичном поиске фильтрует установленные наборы локально.
+
 ## Исправления по полевому отчёту v1.4.6
 
 - **history / chat info читают peer из list/resolve**: `chat list` и `chat resolve` сохраняют полный `InputPeer` (включая `access_hash`) в кэше; числовые ID сначала проверяют кэш и больше не называют положительные ID групп «пользователями».
@@ -590,7 +599,7 @@ tgmcp serve --http --port 8093 --token ваш_случайный_длинный_
 | Инструмент | Основные action |
 |---|---|
 | `system` | `status` / `accounts` / `doctor` |
-| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` |
+| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` / `resolve` / `set_about` |
 | `message` | `send` / `edit` / `delete` / `forward` / `search` / `history` / `react` / `pin` |
 | `group` | `create` / `members` / `add` / `remove` / `permissions` / `comments` / `invite` |
 | `contact` | `list` / `info` / `add` / `delete` / `search` / `resolve` |

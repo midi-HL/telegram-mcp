@@ -256,30 +256,71 @@ func (r *PeerResolver) findInDialogs(ctx context.Context, targetID int64) (tg.In
 			}
 		}
 
-		// 取下一页游标：用最后一个真实 dialog 的 peer + TopMessage。
+		// 取下一页游标：用最后一个真实 dialog 的 peer + TopMessage + 日期。
+		// offsetDate 必须取该 TopMessage 的日期，否则 Telegram 分页永远停在第一页。
 		dialogs, ok := dialogsFrom(res)
 		if !ok || len(dialogs) == 0 {
 			break
 		}
-		if _, complete := res.(*tg.MessagesDialogs); complete || len(dialogs) < pageSize {
+		if _, complete := res.(*tg.MessagesDialogs); complete || len(dialogs) == 0 {
 			break
 		}
-		last := dialogs[len(dialogs)-1]
-		peer, topMsg := dialogPeerAndTop(last)
+		// 取最后一个真实 Dialog（跳过 DialogFolder），并用它的 TopMessage 作游标。
+		var peer tg.PeerClass
+		var topMsg int
+		for i := len(dialogs) - 1; i >= 0; i-- {
+			p, t := dialogPeerAndTop(dialogs[i])
+			if p != nil {
+				peer, topMsg = p, t
+				break
+			}
+		}
 		if peer == nil {
 			break
 		}
-		lastID := PeerIDFromClass(peer)
-		if p, found := r.cachedPeer(lastID); found {
-			offsetPeer = p
-		} else {
+		if topMsg == 0 {
+			// 空会话（无 TopMessage）无法用消息游标翻页，继续只会死循环。
 			break
 		}
+		lastID := PeerIDFromClass(peer)
+		p, found := r.cachedPeer(lastID)
+		if !found {
+			break
+		}
+		offsetPeer = p
 		offsetID = topMsg
-		offsetDate = 0
+		offsetDate = topMessageDate(res, topMsg)
+		if offsetDate == 0 {
+			break
+		}
 	}
 
 	return nil, fmt.Errorf("对话列表里没有 ID %d", targetID)
+}
+
+// topMessageDate 从 dialogs 返回的 Messages 里找到 TopMessage 的日期。
+// messages.getDialogs 分页需要 offsetDate + offsetID + offsetPeer 三者配合。
+func topMessageDate(res tg.MessagesDialogsClass, topMsg int) int {
+	var messages []tg.MessageClass
+	switch v := res.(type) {
+	case *tg.MessagesDialogs:
+		messages = v.Messages
+	case *tg.MessagesDialogsSlice:
+		messages = v.Messages
+	}
+	for _, m := range messages {
+		switch msg := m.(type) {
+		case *tg.Message:
+			if msg.ID == topMsg {
+				return msg.Date
+			}
+		case *tg.MessageService:
+			if msg.ID == topMsg {
+				return msg.Date
+			}
+		}
+	}
+	return 0
 }
 
 // dialogPeerAndTop 从 DialogClass 取出 peer 和 topMessage。

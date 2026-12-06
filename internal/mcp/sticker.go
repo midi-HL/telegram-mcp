@@ -173,18 +173,27 @@ func handleStickerSearch(ctx context.Context, deps *Deps, in StickerInput, out S
 	return nil, out, nil
 }
 
-// stickerSetHashCache 缓存「已安装贴纸包 ID → access_hash」，避免每次 set_id 查询都拉全量。
+// stickerSetHashCache 缓存「账号+已安装贴纸包 ID → access_hash」。
+// access_hash 按账号可能不同，必须按账号隔离，不能全局共用。
 var stickerSetHashCache = struct {
 	sync.Mutex
-	expires time.Time
-	byID    map[int64]int64
-}{}
+	expires   time.Time
+	byAccount map[string]map[int64]int64
+}{byAccount: make(map[string]map[int64]int64)}
+
+func stickerCacheKey(api *tg.Client) string {
+	if api == nil {
+		return ""
+	}
+	return fmt.Sprintf("%p", api)
+}
 
 // lookupInstalledStickerSetHash 从所有已安装贴纸包里找到 setID 对应的 access_hash。
 func lookupInstalledStickerSetHash(ctx context.Context, api *tg.Client, setID int64) (int64, string, bool) {
+	key := stickerCacheKey(api)
 	stickerSetHashCache.Lock()
-	if stickerSetHashCache.byID != nil && time.Now().Before(stickerSetHashCache.expires) {
-		if h, ok := stickerSetHashCache.byID[setID]; ok {
+	if time.Now().Before(stickerSetHashCache.expires) {
+		if h, ok := stickerSetHashCache.byAccount[key][setID]; ok && h != 0 {
 			stickerSetHashCache.Unlock()
 			return h, "", true
 		}
@@ -209,7 +218,8 @@ func lookupInstalledStickerSetHash(ctx context.Context, api *tg.Client, setID in
 		}
 	}
 	stickerSetHashCache.Lock()
-	stickerSetHashCache.byID, stickerSetHashCache.expires = byID, time.Now().Add(5*time.Minute)
+	stickerSetHashCache.byAccount[key] = byID
+	stickerSetHashCache.expires = time.Now().Add(5 * time.Minute)
 	stickerSetHashCache.Unlock()
 	return foundHash, foundName, foundHash != 0
 }

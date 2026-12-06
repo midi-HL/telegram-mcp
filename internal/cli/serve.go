@@ -245,6 +245,13 @@ func (a *App) runServe(ctx context.Context, args []string) error {
 		defer readyCancel()
 		for _, ctl := range initial {
 			if err := runtime.WaitReady(readyCtx, ctl); err != nil && readyCtx.Err() == nil {
+				if lockErr := runtime.LockError(ctl); lockErr != nil {
+					// session 被其他进程占用是致命配置错误：继续运行只会得到
+					// AUTH_KEY_DUPLICATED / 全工具失败，必须在启动阶段明确退出。
+					a.Logger.Error("session 被占用，拒绝启动", zap.Error(lockErr))
+					cancel()
+					return
+				}
 				a.Logger.Warn("账号就绪检查失败（服务继续运行，可在 Web UI 中登录）", zap.Error(err))
 			}
 		}

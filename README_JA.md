@@ -571,6 +571,15 @@ tgmcp serve --http --port 8093 --token あなた自身のランダムな長い�
 
 <a id="tools"></a>
 
+## v1.4.7 実測修正
+
+- **`chat set_about` を追加**：`chat {"action":"set_about","chat":"<ID または @username>","about":"新しい説明"}` は `messages.editChatAbout` を使い、基本グループ・スーパーグループ・チャンネルに対応します。実行後に読み直して新しい `chat` 情報を返します。
+- **peer ページングの根本修正**：`findInDialogs` は `offsetDate + offsetID + offsetPeer` の 3 点でページングし、TopMessage の実際の日付を使います。第一ページで止まらなくなりました。`chat list` / `chat resolve` が `getDialogs` から得た完全な `InputPeer`（`access_hash` 含む）を resolver に書き込み、`message history` / `chat info` / `media download` が直接再利用できます。
+- **media ダウンロードの RPC 分岐**：スーパーグループ/チャンネルは `channels.getMessages`、基本グループ/個人チャットは `messages.getMessages` を使います。
+- **session の排他ロック**：同じ `session.json` で接続できる tgmcp プロセスは 1 つだけです。2 つ目は「session は既に別プロセスが使用中」と明示エラーで停止し、AUTH_KEY_DUPLICATED による静かな切断を防ぎます。実行中に発生した場合も原因付きで error レベルに記録します。
+- **検索結果に会話の所属情報**：`message search` が `chat_id` / `chat_title` を返します。
+- その他：`system` のバージョンがバイナリと一致、`sticker set_info` は `set_id` のみでも `access_hash` を自動補完、QR は実際の有効期限カウントダウンと再生成ボタン、`search_sets` は公開検索が空のときインストール済みセットでローカル絞り込みします。
+
 ## v1.4.6 実測修正
 
 - **list/resolve で見える peer を history/chat info から直接読めるように修正**：`chat list` / `chat resolve` が完全な `InputPeer`（`access_hash` 含む）をキャッシュへ保存し、数字 ID はまずキャッシュを参照します。正数のグループ ID を「ユーザー」と誤表示しません。
@@ -599,7 +608,7 @@ tgmcp serve --http --port 8093 --token あなた自身のランダムな長い�
 | ツール | 主な action |
 |---|---|
 | `system` | `status` / `accounts` / `doctor` |
-| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` |
+| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` / `resolve` / `set_about` |
 | `message` | `send` / `edit` / `delete` / `forward` / `search` / `history` / `react` / `pin` |
 | `group` | `create` / `members` / `add` / `remove` / `permissions` / `comments` / `invite` |
 | `contact` | `list` / `info` / `add` / `delete` / `search` / `resolve` |

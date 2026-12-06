@@ -547,6 +547,15 @@ tgmcp serve --http --port 8093 --token 你自己的随机长字符串
 
 <a id="tools"></a>
 
+## v1.4.7 实测修复说明
+
+- **新增 `chat set_about`**：`chat {"action":"set_about","chat":"<ID或@用户名>","about":"新简介"}`，内部用 `messages.editChatAbout`，基础群、超级群、频道都支持；改完会回读并返回新的 `chat` 详情。
+- **peer 分页根修**：`findInDialogs` 现在按 `offsetDate + offsetID + offsetPeer` 三元组分页，`offsetDate` 取该 TopMessage 的真实日期，不再永远停在第一页；`chat list` / `chat resolve` 从 `getDialogs` 拿到的完整 `InputPeer`（含 `access_hash`）会写入 resolver，`message history` / `chat info` / `media download` 可直接复用。
+- **media 下载按会话类型取消息**：超级群 / 频道走 `channels.getMessages`，基础群 / 私聊走 `messages.getMessages`，附件下载不再先过一道无效解析。
+- **session 独占锁**：同一 `session.json` 只允许一个 tgmcp 进程连接；第二个进程启动时会明确报错「session 已被另一个进程占用」，避免 AUTH_KEY_DUPLICATED 静默踢下线。运行期遇到该错误会以 error 级日志标注原因。
+- **搜索结果带会话归属**：`message search` 结果现在包含 `chat_id` / `chat_title`，便于跨会话核对。
+- 其余：`system` 响应版本号与二进制一致；`sticker set_info` 只给 `set_id` 时自动补 `access_hash`；QR 显示真实过期倒计时并支持重新生成；`search_sets` 无公开结果时回退已安装包本地过滤。
+
 ## v1.4.6 实测修复说明
 
 - **history/chat info 可直接读 list/resolve 可见的会话**：`chat list` 与 `chat resolve` 会把完整 `InputPeer`（含 `access_hash`）写入 peer 缓存；数字 ID 先查缓存，不再把正数群 ID 误报成「用户」。
@@ -575,7 +584,7 @@ tgmcp serve --http --port 8093 --token 你自己的随机长字符串
 | 工具 | 主要 action |
 |---|---|
 | `system` | `status` / `accounts` / `doctor` |
-| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` |
+| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` / `resolve` / `set_about` |
 | `message` | `send` / `edit` / `delete` / `forward` / `search` / `history` / `react` / `pin` |
 | `group` | `create` / `members` / `add` / `remove` / `permissions` / `comments` / `invite` |
 | `contact` | `list` / `info` / `add` / `delete` / `search` / `resolve` |

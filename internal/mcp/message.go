@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -269,10 +270,10 @@ func handleSearch(ctx context.Context, deps *Deps, in MessageInput, out MessageO
 	if err != nil {
 		return messageFail("搜索失败: %v", err)
 	}
-	msgs, users := extractMessages(res)
-	out.Messages = projectMessages(msgs, in.Expand)
+	msgs, users, chats := extractMessagesFull(res)
+	out.Messages = projectMessagesWithEntities(msgs, users, chats, in.Expand)
+	fillChatTitles(out.Messages, chats)
 	out.Messages = wrapMessagesWithTrust(ctx, deps, msgs, out.Messages)
-	_ = users
 	out.Count = len(out.Messages)
 	out.Note = fmt.Sprintf("找到 %d 条", out.Count)
 	return nil, out, nil
@@ -490,6 +491,11 @@ func projectMessage(m *tg.Message, users map[int64]*tg.User) *dto.MessageFull {
 			Date: int64(m.Date),
 			Out:  m.Out,
 		},
+	}
+	if m.PeerID != nil {
+		if id := tgclient.PeerIDFromClass(m.PeerID); id != 0 {
+			full.ChatID = strconv.FormatInt(id, 10)
+		}
 	}
 	if m.FromID != nil {
 		full.SenderID = tgclient.PeerIDFromClass(m.FromID)
@@ -736,4 +742,22 @@ func buildReplyRef(msgID int, original *tg.Message, users map[int64]*tg.User) *d
 func messageFail(format string, args ...any) (*mcp.CallToolResult, MessageOutput, error) {
 	r, _ := fail(format, args...)
 	return r, MessageOutput{}, nil
+}
+
+// fillChatTitles 为消息补充所属会话标题（搜索结果跨会话时用于核对）。
+func fillChatTitles(briefs []dto.MessageBrief, chats []tg.ChatClass) {
+	byID := make(map[string]string)
+	for _, c := range chats {
+		switch ch := c.(type) {
+		case *tg.Channel:
+			byID[strconv.FormatInt(ch.ID, 10)] = ch.Title
+		case *tg.Chat:
+			byID[strconv.FormatInt(ch.ID, 10)] = ch.Title
+		}
+	}
+	for i := range briefs {
+		if briefs[i].ChatID != "" {
+			briefs[i].ChatTitle = byID[briefs[i].ChatID]
+		}
+	}
 }

@@ -64,9 +64,13 @@ type MessageBrief struct {
 	Date     int64  `json:"date"`
 	SenderID int64  `json:"sender,omitempty"`
 	Sender   string `json:"sender_name,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Media    string `json:"media,omitempty"`
-	Out      bool   `json:"out,omitempty"`
+	// ChatID 是消息所属会话的 ID（字符串，防精度丢失）；搜索/全局结果必填。
+	ChatID string `json:"chat_id,omitempty"`
+	// ChatTitle 是消息所属会话标题（若已知）。
+	ChatTitle string `json:"chat_title,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Media     string `json:"media,omitempty"`
+	Out       bool   `json:"out,omitempty"`
 	// Trust 是信任级别：admin / self / external
 	Trust string `json:"trust,omitempty"`
 	// ReplyTo 是被引用消息的 ID

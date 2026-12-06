@@ -567,6 +567,15 @@ Client configuration example:
 
 <a id="tools"></a>
 
+## v1.4.7 field-test fixes
+
+- **New `chat set_about`**: `chat {"action":"set_about","chat":"<ID or @username>","about":"new description"}` uses `messages.editChatAbout`, which works for basic groups, supergroups, and channels; the tool reads back and returns the updated `chat` details.
+- **Peer pagination fixed at the root**: `findInDialogs` now pages with `offsetDate + offsetID + offsetPeer`, using the real TopMessage date; it no longer stops at the first page. Complete `InputPeer` values (with `access_hash`) from `getDialogs` are cached by `chat list` / `chat resolve`, so `message history` / `chat info` / `media download` reuse them directly.
+- **Media download picks the right RPC**: supergroups/channels use `channels.getMessages`; basic groups/private chats use `messages.getMessages`.
+- **Exclusive session lock**: only one tgmcp process may connect with a given `session.json`; a second process fails fast with a clear "session is already in use" error instead of silently triggering AUTH_KEY_DUPLICATED. Runtime occurrences are logged at error level with the likely cause.
+- **Search results carry chat ownership**: `message search` now returns `chat_id` / `chat_title`.
+- Also: `system` version matches the binary, `sticker set_info` auto-fills `access_hash` from installed sets when only `set_id` is given, the QR page shows the real expiry countdown and a regenerate button, and `search_sets` falls back to local installed-set filtering when public search is empty.
+
 ## v1.4.6 field-test fixes
 
 - **history / chat info now read peers visible in list/resolve**: `chat list` and `chat resolve` store complete `InputPeer` values (including `access_hash`) in the peer cache; numeric IDs check that cache first and no longer mislabel positive group IDs as users.
@@ -595,7 +604,7 @@ Client configuration example:
 | Tool | Main actions |
 |---|---|
 | `system` | `status` / `accounts` / `doctor` |
-| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` |
+| `chat` | `list` / `info` / `unread` / `folders` / `mark_read` / `resolve` / `set_about` |
 | `message` | `send` / `edit` / `delete` / `forward` / `search` / `history` / `react` / `pin` |
 | `group` | `create` / `members` / `add` / `remove` / `permissions` / `comments` / `invite` |
 | `contact` | `list` / `info` / `add` / `delete` / `search` / `resolve` |

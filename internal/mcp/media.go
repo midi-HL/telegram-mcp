@@ -14,44 +14,45 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/midi-HL/telegram-mcp/internal/dto"
+	tgclient "github.com/midi-HL/telegram-mcp/internal/telegram"
 )
 
 // MediaInput 是 media 工具的输入。
 type MediaInput struct {
 	// Action: send_photo / send_file / send_video / send_voice / send_album / download / view_image
-	Action string `json:"action" jsonschema:"send_photo|send_file|send_video|send_voice|send_album|download|view_image"`
-	Chat   string `json:"chat,omitempty" jsonschema:"chat id"`
-	Path   string `json:"path,omitempty" jsonschema:"local file path to upload"`
+	Action string   `json:"action" jsonschema:"send_photo|send_file|send_video|send_voice|send_album|download|view_image"`
+	Chat   string   `json:"chat,omitempty" jsonschema:"chat id"`
+	Path   string   `json:"path,omitempty" jsonschema:"local file path to upload"`
 	Paths  []string `json:"paths,omitempty" jsonschema:"multiple paths for album"`
-	Text   string `json:"text,omitempty" jsonschema:"caption"`
-	MsgID  int    `json:"msg_id,omitempty" jsonschema:"message id to download"`
-	Out    string `json:"out,omitempty" jsonschema:"output dir for download"`
+	Text   string   `json:"text,omitempty" jsonschema:"caption"`
+	MsgID  int      `json:"msg_id,omitempty" jsonschema:"message id to download"`
+	Out    string   `json:"out,omitempty" jsonschema:"output dir for download"`
 	// ViewImage 用
-	MaxSize int `json:"max_size,omitempty" jsonschema:"max bytes for view_image, default 2MB"`
+	MaxSize int    `json:"max_size,omitempty" jsonschema:"max bytes for view_image, default 2MB"`
 	Account string `json:"account,omitempty" jsonschema:"account name"`
 }
 
 // MediaOutput 是 media 工具的输出。
 type MediaOutput struct {
-	Action   string          `json:"action"`
-	MsgID    int             `json:"msg_id,omitempty"`
-	MsgIDs   []int           `json:"msg_ids,omitempty"`
-	FilePath string          `json:"file_path,omitempty"`
-	Size     int64           `json:"size,omitempty"`
-	Mime     string          `json:"mime,omitempty"`
-	Width    int             `json:"width,omitempty"`
-	Height   int             `json:"height,omitempty"`
-	Duration int             `json:"duration,omitempty"`
-	Base64   string          `json:"base64,omitempty"`
+	Action    string         `json:"action"`
+	MsgID     int            `json:"msg_id,omitempty"`
+	MsgIDs    []int          `json:"msg_ids,omitempty"`
+	FilePath  string         `json:"file_path,omitempty"`
+	Size      int64          `json:"size,omitempty"`
+	Mime      string         `json:"mime,omitempty"`
+	Width     int            `json:"width,omitempty"`
+	Height    int            `json:"height,omitempty"`
+	Duration  int            `json:"duration,omitempty"`
+	Base64    string         `json:"base64,omitempty"`
 	MediaType string         `json:"media_type,omitempty"`
-	Note     string          `json:"note,omitempty"`
-	Meta     *dto.MediaMeta  `json:"meta,omitempty"`
+	Note      string         `json:"note,omitempty"`
+	Meta      *dto.MediaMeta `json:"meta,omitempty"`
 }
 
 // registerMediaTools 注册 media 工具。
 func registerMediaTools(s *mcp.Server, deps *Deps) {
 	mcp.AddTool(s, &mcp.Tool{
-		Name: "media",
+		Name:        "media",
 		Description: "媒体上传下载。action: send_photo 发图 / send_file 发文件 / send_video 发视频 / send_voice 发语音 / send_album 发相册 / download 下载 / view_image 按需看图（base64）",
 		Annotations: &mcp.ToolAnnotations{Title: "媒体", ReadOnlyHint: false},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in MediaInput) (*mcp.CallToolResult, MediaOutput, error) {
@@ -267,7 +268,7 @@ func handleSendAlbum(ctx context.Context, deps *Deps, in MediaInput, out MediaOu
 	}
 
 	res, err := acc.API().MessagesSendMultiMedia(ctx, &tg.MessagesSendMultiMediaRequest{
-		Peer:   peer,
+		Peer:       peer,
 		MultiMedia: medias,
 	})
 	if err != nil {
@@ -298,14 +299,11 @@ func handleDownload(ctx context.Context, deps *Deps, in MediaInput, out MediaOut
 		return nil, out, nil
 	}
 
-	// 取消息
-	msgs, err := acc.API().MessagesGetMessages(ctx, []tg.InputMessageClass{
-		&tg.InputMessageID{ID: in.MsgID},
-	})
-	_ = peer
+	// 取消息：超级群/频道必须走 channels.getMessages 并带真实 channel peer，
+	// 否则 messages.getMessages 对部分频道会返回空或找不到。
+	msgs, err := getMessageForPeer(ctx, acc, peer, in.MsgID)
 	if err != nil {
-		out.Note = fmt.Sprintf("获取消息失败: %v", err)
-		return nil, out, nil
+		return mediaFail("获取消息失败: %v", err)
 	}
 	msgList, _ := extractMessages(msgs)
 	if len(msgList) == 0 {
@@ -355,18 +353,18 @@ func handleViewImage(ctx context.Context, deps *Deps, in MediaInput, out MediaOu
 		out.Note = "view_image 需要 chat 和 msg_id"
 		return nil, out, nil
 	}
-	acc, _, _, err := deps.withAccount(ctx, in.Account)
+	acc, resolver, _, err := deps.withAccount(ctx, in.Account)
 	if err != nil {
-		out.Note = err.Error()
-		return nil, out, nil
+		return mediaFail("%v", err)
+	}
+	peer, err := resolver.Resolve(ctx, in.Chat)
+	if err != nil {
+		return mediaFail("%v。可先用 chat list / chat resolve 刷新 peer 缓存", err)
 	}
 
-	msgs, err := acc.API().MessagesGetMessages(ctx, []tg.InputMessageClass{
-		&tg.InputMessageID{ID: in.MsgID},
-	})
+	msgs, err := getMessageForPeer(ctx, acc, peer, in.MsgID)
 	if err != nil {
-		out.Note = fmt.Sprintf("获取消息失败: %v", err)
-		return nil, out, nil
+		return mediaFail("获取消息失败: %v", err)
 	}
 	msgList, _ := extractMessages(msgs)
 	if len(msgList) == 0 {
@@ -546,4 +544,26 @@ func extFromMime(mime string) string {
 	default:
 		return "bin"
 	}
+}
+
+// getMessageForPeer 按会话类型选择正确的取消息 RPC。
+// 超级群/频道用 channels.getMessages，基础群/私聊用 messages.getMessages。
+func getMessageForPeer(ctx context.Context, acc *tgclient.Account, peer tg.InputPeerClass, msgID int) (tg.MessagesMessagesClass, error) {
+	switch p := peer.(type) {
+	case *tg.InputPeerChannel:
+		return acc.API().ChannelsGetMessages(ctx, &tg.ChannelsGetMessagesRequest{
+			Channel: &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: p.AccessHash},
+			ID:      []tg.InputMessageClass{&tg.InputMessageID{ID: msgID}},
+		})
+	case *tg.InputPeerChat, *tg.InputPeerUser, *tg.InputPeerSelf:
+		return acc.API().MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: msgID}})
+	default:
+		return nil, fmt.Errorf("不支持的 peer 类型 %T", peer)
+	}
+}
+
+// mediaFail 返回 MCP 错误结果。
+func mediaFail(format string, args ...any) (*mcp.CallToolResult, MediaOutput, error) {
+	r, _ := fail(format, args...)
+	return r, MediaOutput{}, nil
 }

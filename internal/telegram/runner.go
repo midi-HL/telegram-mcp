@@ -5,6 +5,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/gotd/td/tgerr"
 	"go.uber.org/zap"
 )
 
@@ -29,10 +30,12 @@ type Runtime struct {
 type AccountActivator func(ctx context.Context, acc *Account) error
 
 type runCtl struct {
-	cancel context.CancelFunc
-	ready  chan struct{}
-	err    error
-	mu     sync.Mutex
+	cancel  context.CancelFunc
+	ready   chan struct{}
+	done    chan struct{}
+	err     error
+	lockErr error
+	mu      sync.Mutex
 }
 
 // NewRuntime 创建账号运行器。
@@ -55,12 +58,19 @@ func (r *Runtime) Activate(acc *Account) *runCtl {
 	if acc == nil {
 		return nil
 	}
-	ctl := &runCtl{ready: make(chan struct{})}
+	ctl := &runCtl{ready: make(chan struct{}), done: make(chan struct{})}
 
 	r.mu.Lock()
-	if old := r.running[acc.Name]; old != nil && old.cancel != nil {
+	old := r.running[acc.Name]
+	r.mu.Unlock()
+	if old != nil && old.cancel != nil {
+		// 先取消旧循环，并等它真正退出（释放 session 锁）后再启动新连接。
+		// 否则同进程两把锁都会成功，旧连接仍可能与新连接共用同一 auth key。
 		old.cancel()
+		<-old.done
 	}
+
+	r.mu.Lock()
 	r.running[acc.Name] = ctl
 	runCtx, cancel := context.WithCancel(r.ctx)
 	ctl.cancel = cancel
@@ -71,6 +81,24 @@ func (r *Runtime) Activate(acc *Account) *runCtl {
 
 	go func() {
 		defer r.wg.Done()
+		defer close(ctl.done)
+		// 同一 session 只能有一个进程连接，否则会 AUTH_KEY_DUPLICATED。
+		lock, lockErr := AcquireSessionLock(acc.SessionPath())
+		if lockErr != nil {
+			r.logger.Error("账号 session 被占用，拒绝连接", zap.String("account", acc.Name), zap.Error(lockErr))
+			ctl.mu.Lock()
+			ctl.err = lockErr
+			ctl.lockErr = lockErr
+			ctl.mu.Unlock()
+			select {
+			case <-ctl.ready:
+			default:
+				close(ctl.ready)
+			}
+			return
+		}
+		defer lock.Release()
+
 		waiter := NewFloodWaiter(r.logger)
 		err := waiter.Run(runCtx, func(ctx context.Context) error {
 			return acc.Client().Run(ctx, func(ctx context.Context) error {
@@ -97,7 +125,12 @@ func (r *Runtime) Activate(acc *Account) *runCtl {
 			})
 		})
 		if err != nil && runCtx.Err() == nil {
-			r.logger.Error("账号运行失败", zap.String("account", acc.Name), zap.Error(err))
+			if isAuthKeyDuplicated(err) {
+				r.logger.Error("Telegram 返回 AUTH_KEY_DUPLICATED：同一账号的 session 正在被另一个进程/实例使用，账号已被服务端踢下线。请停止重复的 tgmcp 进程。",
+					zap.String("account", acc.Name), zap.Error(err))
+			} else {
+				r.logger.Error("账号运行失败", zap.String("account", acc.Name), zap.Error(err))
+			}
 		}
 		if err != nil {
 			ctl.mu.Lock()
@@ -131,6 +164,16 @@ func (r *Runtime) ActivateExisting() []*runCtl {
 	return out
 }
 
+// LockError 返回 session 锁冲突错误（若账号因锁失败未启动）。
+func (r *Runtime) LockError(ctl *runCtl) error {
+	if ctl == nil {
+		return nil
+	}
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	return ctl.lockErr
+}
+
 // WaitReady 等待账号进入 Run 回调并完成激活（或失败）。
 func (r *Runtime) WaitReady(ctx context.Context, ctl *runCtl) error {
 	if ctl == nil {
@@ -148,3 +191,8 @@ func (r *Runtime) WaitReady(ctx context.Context, ctl *runCtl) error {
 
 // Wait 等待全部账号运行循环退出（服务关闭时调用）。
 func (r *Runtime) Wait() { r.wg.Wait() }
+
+// isAuthKeyDuplicated 判断是否需要把重复 key 错误单独高亮。
+func isAuthKeyDuplicated(err error) bool {
+	return tgerr.Is(err, "AUTH_KEY_DUPLICATED")
+}

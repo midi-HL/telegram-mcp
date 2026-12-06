@@ -15,9 +15,10 @@ import (
 
 // ChatInput 是 chat 工具的输入。
 type ChatInput struct {
-	// Action: list / info / unread / mark_read / folders / resolve
-	Action  string   `json:"action" jsonschema:"list|info|unread|mark_read|folders|resolve"`
+	// Action: list / info / unread / mark_read / folders / resolve / set_about
+	Action  string   `json:"action" jsonschema:"list|info|unread|mark_read|folders|resolve|set_about"`
 	Chat    string   `json:"chat,omitempty" jsonschema:"chat id string or @username or title keyword"`
+	About   string   `json:"about,omitempty" jsonschema:"new group/channel description for set_about"`
 	Limit   int      `json:"limit,omitempty" jsonschema:"default 50, max 200"`
 	Offset  int      `json:"offset,omitempty" jsonschema:"pagination offset for list"`
 	Expand  []string `json:"expand,omitempty" jsonschema:"full|members|permissions"`
@@ -52,7 +53,7 @@ func chatFail(format string, args ...any) (*mcp.CallToolResult, ChatOutput, erro
 func registerChatTools(s *mcp.Server, deps *Deps) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "chat",
-		Description: "会话管理。所有 id 输出均为字符串；chat 输入也用字符串。action: list / info / unread / mark_read / folders / resolve（按标题或 ID 找候选）",
+		Description: "会话管理。所有 id 输出均为字符串；chat 输入也用字符串。action: list / info / unread / mark_read / folders / resolve（按标题或 ID 找候选）/ set_about（改群或频道简介）",
 		Annotations: &mcp.ToolAnnotations{Title: "会话", ReadOnlyHint: false},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in ChatInput) (*mcp.CallToolResult, ChatOutput, error) {
 		return handleChat(ctx, deps, in)
@@ -81,8 +82,11 @@ func handleChat(ctx context.Context, deps *Deps, in ChatInput) (*mcp.CallToolRes
 	case "resolve":
 		out.Action = "resolve"
 		return handleChatResolve(ctx, deps, in, out)
+	case "set_about":
+		out.Action = "set_about"
+		return handleChatSetAbout(ctx, deps, in, out)
 	default:
-		return chatFail("未知 action %q（支持 list / info / unread / mark_read / folders / resolve）", in.Action)
+		return chatFail("未知 action %q（支持 list / info / unread / mark_read / folders / resolve / set_about）", in.Action)
 	}
 }
 
@@ -118,6 +122,12 @@ func handleChatList(ctx context.Context, deps *Deps, in ChatInput, out ChatOutpu
 			resolver.StorePeer(d.InputPeer, d.Username)
 		}
 		if deps.Cache != nil {
+			// 列表页没有简介字段，不能拿空字符串覆盖已有 about。
+			if extra.About == "" {
+				if old, err := deps.Cache.GetChat(ctx, brief.ID); err == nil && old != nil {
+					extra.About = old.About
+				}
+			}
 			_ = deps.Cache.UpsertChat(ctx, brief, extra)
 		}
 	}
@@ -143,9 +153,10 @@ func handleChatInfo(ctx context.Context, deps *Deps, in ChatInput, out ChatOutpu
 		return chatFail("%v。可先用 chat resolve 按标题查找候选，或用 chat list 刷新 peer 缓存", err)
 	}
 
-	// 先尝试缓存
-	if deps.Cache != nil {
-		if cached, err := deps.Cache.GetChat(ctx, PeerIDOf(peer)); err == nil && cached != nil {
+	// 列表缓存只保存轻量字段，没有 about/成员/权限；只有请求 expand 时才用它，
+	// 否则 info 必须实时拉取，避免把缓存里的空 about 当成真实简介。
+	if deps.Cache != nil && len(in.Expand) == 0 {
+		if cached, err := deps.Cache.GetChat(ctx, PeerIDOf(peer)); err == nil && cached != nil && cached.About != "" {
 			out.Chat = cached
 			out.Message = "来自缓存"
 			return nil, out, nil
@@ -320,5 +331,47 @@ func handleChatResolve(ctx context.Context, deps *Deps, in ChatInput, out ChatOu
 	out.Chats = candidates
 	out.Total = len(candidates)
 	out.Message = fmt.Sprintf("找到 %d 个候选", len(candidates))
+	return nil, out, nil
+}
+
+// handleChatSetAbout 修改群组/频道简介。
+// messages.editChatAbout 同时支持基础群、超级群与频道（gotd peers 内部也走它）。
+func handleChatSetAbout(ctx context.Context, deps *Deps, in ChatInput, out ChatOutput) (*mcp.CallToolResult, ChatOutput, error) {
+	if in.Chat == "" {
+		return chatFail("set_about 需要 chat（ID 字符串或 @username）")
+	}
+	// about 允许为空字符串：表示清空简介。
+	acc, resolver, _, err := deps.withAccount(ctx, in.Account)
+	if err != nil {
+		return chatFail("%v", err)
+	}
+	peer, err := resolver.Resolve(ctx, in.Chat)
+	if err != nil {
+		return chatFail("%v。可先用 chat resolve 或 chat list 刷新 peer 缓存", err)
+	}
+	switch peer.(type) {
+	case *tg.InputPeerChat, *tg.InputPeerChannel:
+	default:
+		return chatFail("set_about 只支持基础群、超级群与频道（不支持私聊用户）")
+	}
+
+	if _, err := acc.API().MessagesEditChatAbout(ctx, &tg.MessagesEditChatAboutRequest{
+		Peer:  peer,
+		About: in.About,
+	}); err != nil {
+		return chatFail("修改简介失败: %v", err)
+	}
+
+	// 回读确认；失败不影响修改结果，只把 note 写清楚。
+	if deps.Cache != nil {
+		_ = deps.Cache.DeleteChat(ctx, PeerIDOf(peer))
+	}
+	full, readErr := fetchChatFull(ctx, deps, in.Account, peer, nil)
+	if readErr == nil && full != nil {
+		out.Chat = full
+		out.Message = "简介已更新"
+	} else {
+		out.Message = "简介已更新（回读失败，未校验）"
+	}
 	return nil, out, nil
 }

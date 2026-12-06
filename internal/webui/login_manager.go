@@ -246,6 +246,13 @@ func (m *LoginManager) runQR(ctx context.Context, sess *LoginSession, acc *tgcli
 		defer sess.cancel()
 	}
 
+	// 临时登录连接也要持 session 锁，避免与 serve 常驻连接抢同一 auth key。
+	lock, lockErr := tgclient.AcquireSessionLock(acc.SessionPath())
+	if lockErr != nil {
+		sess.setError(lockErr.Error())
+		return
+	}
+
 	runErr := acc.Client().Run(ctx, func(ctx context.Context) error {
 		loggedIn := qrlogin.OnLoginToken(acc.Dispatcher())
 		_, authErr := acc.Client().QR().Auth(ctx, loggedIn, func(ctx context.Context, token qrlogin.Token) error {
@@ -272,10 +279,12 @@ func (m *LoginManager) runQR(ctx context.Context, sess *LoginSession, acc *tgcli
 		return nil
 	})
 	if runErr != nil {
+		lock.Release()
 		sess.setError(fmt.Sprintf("扫码登录失败: %v", normalizeLoginEnd(runErr)))
 		return
 	}
-	// 临时连接已关闭，再同步启动并等待常驻账号就绪。
+	// 必须等临时连接完全关闭并释放锁后，才能启动常驻连接。
+	lock.Release()
 	if err := m.finishLogin(sess, acc, &tgclient.Status{Authorized: true}); err != nil {
 		sess.setError(fmt.Sprintf("激活账号失败: %v", err))
 	}
@@ -378,6 +387,13 @@ func (m *LoginManager) runPhone(ctx context.Context, sess *LoginSession, acc *tg
 		defer sess.cancel()
 	}
 
+	// 临时登录连接也要持 session 锁，避免与 serve 常驻连接抢同一 auth key。
+	lock, lockErr := tgclient.AcquireSessionLock(acc.SessionPath())
+	if lockErr != nil {
+		sess.setError(lockErr.Error())
+		return
+	}
+
 	runErr := acc.Client().Run(ctx, func(ctx context.Context) error {
 		opts := tgclient.AuthOptions{
 			Mode:     tgclient.AuthModePhone,
@@ -400,9 +416,12 @@ func (m *LoginManager) runPhone(ctx context.Context, sess *LoginSession, acc *tg
 		return nil
 	})
 	if runErr != nil {
+		lock.Release()
 		sess.setError(fmt.Sprintf("手机号登录失败: %v", normalizeLoginEnd(runErr)))
 		return
 	}
+	// 临时连接关闭并释放锁后，再启动常驻连接。
+	lock.Release()
 	if err := m.finishLogin(sess, acc, &tgclient.Status{Authorized: true}); err != nil {
 		sess.setError(fmt.Sprintf("激活账号失败: %v", err))
 	}

@@ -412,3 +412,9 @@ func (s *Store) QueryRowContext(ctx context.Context, query string, args ...any) 
 func (s *Store) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	return s.db.ExecContext(ctx, query, args...)
 }
+
+// DeleteChat 删除单个聊天缓存（简介等字段更新后调用）。
+func (s *Store) DeleteChat(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM chats WHERE id=?`, id)
+	return err
+}

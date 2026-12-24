@@ -134,6 +134,11 @@ func (a *App) runServe(ctx context.Context, args []string) error {
 	var callManager *call.Manager
 	if cfg.Call.CallEnabled() {
 		callManager = call.New(cfg.Call, cfg.ASR, cfg.DataDir, a.Logger, wakeEngine)
+		for _, name := range pool.Names() {
+			if acc, ok := pool.Get(name); ok {
+				callManager.Register(acc)
+			}
+		}
 	}
 
 	deps := &tgmcp.Deps{
@@ -156,6 +161,9 @@ func (a *App) runServe(ctx context.Context, args []string) error {
 		}
 		if !status.Authorized {
 			return fmt.Errorf("账号 %q 未授权", acc.Name)
+		}
+		if callManager != nil {
+			callManager.Activate(actx, acc)
 		}
 
 		var handlers []tgclient.MessageHandler
@@ -214,6 +222,9 @@ func (a *App) runServe(ctx context.Context, args []string) error {
 		persistent, err := tgclient.NewAccount(*saved)
 		if err != nil {
 			return err
+		}
+		if callManager != nil {
+			callManager.Register(persistent)
 		}
 		ctl := runtime.Activate(persistent)
 		readyCtx, cancel := context.WithTimeout(runCtx, 30*time.Second)

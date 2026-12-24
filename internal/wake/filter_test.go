@@ -69,3 +69,50 @@ func TestWakeTestBypassesFilters(t *testing.T) {
 		t.Fatal("测试唤醒应始终投递，不受过滤影响")
 	}
 }
+
+func TestSessionAllowedBroadcast(t *testing.T) {
+	cfg := config.DefaultWake()
+	if !sessionAllowed(cfg, "anything") || !sessionAllowed(cfg, "") {
+		t.Fatal("无 target/targets 时应广播所有会话")
+	}
+}
+
+func TestSessionAllowedSingleTarget(t *testing.T) {
+	cfg := config.DefaultWake()
+	cfg.Target = "Claude"
+	cases := map[string]bool{
+		"claude-desktop": true,
+		"MyCLAUDE":       true,
+		"cursor":         false,
+		"":               false,
+	}
+	for name, want := range cases {
+		if got := sessionAllowed(cfg, name); got != want {
+			t.Errorf("target=%q name=%q got=%v want=%v", cfg.Target, name, got, want)
+		}
+	}
+}
+
+func TestSessionAllowedTargets(t *testing.T) {
+	cfg := config.DefaultWake()
+	cfg.Targets = []config.WakeTarget{
+		{Name: "claude", Enabled: true},
+		{Name: "cursor", Enabled: false},
+	}
+	cases := map[string]bool{
+		"claude-desktop": true,
+		"cursor":         false,
+		"other":          false,
+		"":               false,
+	}
+	for name, want := range cases {
+		if got := sessionAllowed(cfg, name); got != want {
+			t.Errorf("name=%q got=%v want=%v", name, got, want)
+		}
+	}
+
+	cfg.Target = "claude" // targets 非空时优先于 target
+	if sessionAllowed(cfg, "cursor") {
+		t.Error("targets 非空时应忽略 target")
+	}
+}

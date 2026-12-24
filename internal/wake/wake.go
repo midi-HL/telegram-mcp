@@ -161,6 +161,9 @@ func (e *Engine) Stats() map[string]any {
 		"chat_ids":         e.cfg.ChatIDs,
 		"folder_ids":       e.cfg.FolderIDs,
 		"sender_ids":       e.cfg.SenderIDs,
+		"target":           e.cfg.Target,
+		"targets":          e.cfg.Targets,
+		"sessions":         e.sessionNames(),
 		"debounce_seconds": e.cfg.DebounceSeconds,
 		"transport":        e.transport,
 	}
@@ -209,6 +212,9 @@ func (e *Engine) Handle(ctx context.Context, ev Event) {
 	if e.wantChannel("notify") || e.wantChannel("sampling") {
 		if srv := e.currentServer(); srv != nil {
 			for ss := range srv.Sessions() {
+				if !sessionAllowed(cfg, sessionName(ss)) {
+					continue
+				}
 				if e.wantChannel("notify") {
 					if err := ss.Log(ctx, &mcp.LoggingMessageParams{
 						Level:  "info",
@@ -356,6 +362,49 @@ func (e *Engine) format(ev Event, prompt string, cfg config.Wake, trusted bool) 
 	return b.String()
 }
 
+// sessionName 从会话的 InitializeParams 提取 clientInfo.name。
+// 取不到返回空字符串。
+func sessionName(ss *mcp.ServerSession) string {
+	if ss == nil {
+		return ""
+	}
+	p := ss.InitializeParams()
+	if p == nil || p.ClientInfo == nil {
+		return ""
+	}
+	return p.ClientInfo.Name
+}
+
+// sessionAllowed 判断某个会话名是否应收到唤醒通知（仅影响 notify/progress/sampling）。
+//   - Targets 非空：只投递命中且 Enabled 的目标；
+//   - 否则 Target 非空：只投递名称命中的会话；
+//   - 两者都为空：旧行为，广播全部会话。
+//
+// 名称匹配为大小写不敏感的子串匹配；取不到会话名的会话在指定模式下不会投递。
+func sessionAllowed(cfg config.Wake, name string) bool {
+	lower := strings.ToLower(name)
+	if len(cfg.Targets) > 0 {
+		for _, t := range cfg.Targets {
+			if t.Enabled && nameMatches(t.Name, lower) {
+				return true
+			}
+		}
+		return false
+	}
+	if cfg.Target != "" {
+		return nameMatches(cfg.Target, lower)
+	}
+	return true
+}
+
+func nameMatches(pattern, lowerName string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	if p == "" {
+		return false
+	}
+	return strings.Contains(lowerName, p)
+}
+
 // matchFilters 判断事件是否命中唤醒范围。
 // ChatIDs / FolderIDs 是「任一命中」；SenderIDs 非空时作为额外 AND 条件。
 func (e *Engine) matchFilters(ctx context.Context, ev Event, cfg config.Wake) bool {
@@ -398,6 +447,19 @@ func (e *Engine) wantChannel(name string) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.cfg.Mode == "all" || e.cfg.Mode == name
+}
+
+// sessionNames 返回当前所有 MCP 会话的 clientInfo.name（按会话注册顺序）。
+func (e *Engine) sessionNames() []string {
+	srv := e.currentServer()
+	if srv == nil {
+		return nil
+	}
+	var names []string
+	for ss := range srv.Sessions() {
+		names = append(names, sessionName(ss))
+	}
+	return names
 }
 
 func (e *Engine) currentServer() *mcp.Server {

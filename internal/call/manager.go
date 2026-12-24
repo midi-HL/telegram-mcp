@@ -6,6 +6,7 @@ package call
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"net/http"
@@ -16,11 +17,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram/calls"
 	"github.com/gotd/td/tg"
-	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"go.uber.org/zap"
 
@@ -63,14 +64,31 @@ type Event struct {
 
 // Status 是通话状态快照。
 type Status struct {
-	Account     string       `json:"account"`
-	State       State        `json:"state"`
-	Peer        string       `json:"peer,omitempty"`
-	PeerID      int64        `json:"peer_id,omitempty"`
-	StartedAt   *time.Time   `json:"started_at,omitempty"`
-	ConnectedAt *time.Time   `json:"connected_at,omitempty"`
-	Transcripts []Transcript `json:"transcripts,omitempty"`
-	Events      []Event      `json:"events,omitempty"`
+	Account        string       `json:"account"`
+	State          State        `json:"state"`
+	Peer           string       `json:"peer,omitempty"`
+	PeerID         int64        `json:"peer_id,omitempty"`
+	StartedAt      *time.Time   `json:"started_at,omitempty"`
+	ConnectedAt    *time.Time   `json:"connected_at,omitempty"`
+	InPacketsTotal int64        `json:"in_packets_total"`
+	TrackReceived  bool         `json:"track_received"`
+	Transcripts    []Transcript `json:"transcripts,omitempty"`
+	Events         []Event      `json:"events,omitempty"`
+}
+
+// CallRecord 是一通通话落盘到 dataDir/calls/ 的 JSON 记录。
+type CallRecord struct {
+	Account        string       `json:"account"`
+	Peer           string       `json:"peer"`
+	PeerID         int64        `json:"peer_id"`
+	StartedAt      time.Time    `json:"started_at"`
+	ConnectedAt    *time.Time   `json:"connected_at,omitempty"`
+	EndedAt        *time.Time   `json:"ended_at,omitempty"`
+	State          State        `json:"state"`
+	Events         []Event      `json:"events,omitempty"`
+	Transcripts    []Transcript `json:"transcripts,omitempty"`
+	InPacketsTotal int64        `json:"in_packets_total"`
+	TrackReceived  bool         `json:"track_received"`
 }
 
 // Manager 管理所有账号的通话（每账号同时一通）。
@@ -109,12 +127,17 @@ type attempt struct {
 	seq         uint16
 	timestamp   uint32
 	inPackets   [][]byte
+	inTotal     int64
+	trackSeen   bool
 	speaking    bool
 	segSeq      int
 	history     []chatMsg
 	speakMu     sync.Mutex
 	echoUntil   time.Time
 	outgoing    bool
+	recordPath  string
+	endedAt     time.Time
+	events      []Event
 	ctx         context.Context
 	cancel      context.CancelFunc
 	asrCtx      context.Context
@@ -248,9 +271,16 @@ func (m *Manager) lookup(account string, owner *tgclient.Account) *session {
 }
 
 func (s *session) addEventLocked(kind, detail string) {
-	s.events = append(s.events, Event{Time: time.Now(), Kind: kind, Detail: detail})
+	ev := Event{Time: time.Now(), Kind: kind, Detail: detail}
+	s.events = append(s.events, ev)
 	if len(s.events) > 100 {
 		s.events = s.events[len(s.events)-100:]
+	}
+	if s.current != nil {
+		s.current.events = append(s.current.events, ev)
+		if len(s.current.events) > 100 {
+			s.current.events = s.current.events[len(s.current.events)-100:]
+		}
 	}
 }
 
@@ -267,6 +297,7 @@ func (m *Manager) beginLocked(sess *session, state State, peer string, peerID in
 	ctx, cancel := context.WithCancel(sess.ctx)
 	asrCtx, stopASR := context.WithCancel(sess.ctx)
 	active := &attempt{ctx: ctx, cancel: cancel, asrCtx: asrCtx, stopASR: stopASR, state: state, peer: peer, peerID: peerID, startedAt: time.Now(), outgoing: state == StateDialing, seq: uint16(rand.Intn(60000)), timestamp: rand.Uint32()}
+	active.recordPath = filepath.Join(m.dataDir, "calls", recordName(sess.account, active.startedAt))
 	sess.current = active
 	active.timer = time.AfterFunc(m.ringTimeout(), func() { _ = m.finish(sess, active, StateTimeout, true) })
 	return active
@@ -284,7 +315,7 @@ func (m *Manager) handleUpdate(ctx context.Context, sess *session, update *tg.Up
 			return nil
 		}
 		active.input = tg.InputPhoneCall{ID: request.ID, AccessHash: request.AccessHash}
-		active.client = calls.NewClient(sess.owner.API(), calls.Options{})
+		active.client = calls.NewClient(sess.owner.API(), calls.Options{Logger: newGotdLogger(m.logger)})
 		active.client.OnIncoming(func(in *calls.IncomingCall) { active.incoming = in })
 		err := active.client.Handle(ctx, update)
 		sess.addEventLocked("incoming", "收到来电")
@@ -373,11 +404,13 @@ func (m *Manager) finish(sess *session, active *attempt, state State, send bool)
 	busy := active.incoming != nil
 	peer, conn := active.input, active.conn
 	active.state = state
+	active.endedAt = time.Now()
 	active.timer.Stop()
 	active.cancel()
 	active.incoming, active.conn, active.pending = nil, nil, nil
 	sess.addEventLocked(string(state), "")
 	sess.mu.Unlock()
+	m.writeRecord(sess, active)
 	if conn != nil {
 		go func() {
 			if err := conn.Close(); err != nil {
@@ -412,7 +445,7 @@ func (m *Manager) Start(ctx context.Context, acc *tgclient.Account, account stri
 		sess.mu.Unlock()
 		return nil, fmt.Errorf("账号 %s 已有通话进行中，先 hangup", account)
 	}
-	active.client = calls.NewClient(tg.NewClient(dialInvoker{acc.API().Invoker(), sess, active}), calls.Options{})
+	active.client = calls.NewClient(tg.NewClient(dialInvoker{acc.API().Invoker(), sess, active}), calls.Options{Logger: newGotdLogger(m.logger)})
 	sess.addEventLocked("dialing", peerLabel)
 	status := sess.snapshotLocked()
 	sess.mu.Unlock()
@@ -502,13 +535,88 @@ func (s *session) snapshotLocked() *Status {
 			status.ConnectedAt = &connected
 		}
 		status.Transcripts = append([]Transcript(nil), active.transcripts...)
+		status.InPacketsTotal = active.inTotal
+		status.TrackReceived = active.trackSeen
 	}
 	return status
 }
 
+// writeRecord 把当前通话快照写入 dataDir/calls/，失败只记日志。
+func (m *Manager) writeRecord(sess *session, active *attempt) {
+	if active == nil || active.recordPath == "" {
+		return
+	}
+	sess.mu.Lock()
+	rec := CallRecord{
+		Account:        sess.account,
+		Peer:           active.peer,
+		PeerID:         active.peerID,
+		StartedAt:      active.startedAt,
+		State:          active.state,
+		Events:         append([]Event(nil), active.events...),
+		Transcripts:    append([]Transcript(nil), active.transcripts...),
+		InPacketsTotal: active.inTotal,
+		TrackReceived:  active.trackSeen,
+	}
+	if !active.connectedAt.IsZero() {
+		connected := active.connectedAt
+		rec.ConnectedAt = &connected
+	}
+	if !active.endedAt.IsZero() {
+		ended := active.endedAt
+		rec.EndedAt = &ended
+	}
+	path := active.recordPath
+	sess.mu.Unlock()
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		m.logger.Warn("通话记录编码失败", zap.String("account", sess.account), zap.Error(err))
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		m.logger.Warn("创建通话记录目录失败", zap.String("account", sess.account), zap.Error(err))
+		return
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		m.logger.Warn("打开通话记录文件失败", zap.String("account", sess.account), zap.Error(err))
+		return
+	}
+	_, werr := file.Write(data)
+	cerr := file.Close()
+	if werr != nil || cerr != nil {
+		m.logger.Warn("写入通话记录失败", zap.String("account", sess.account), zap.Error(werr))
+	}
+}
+
+// recordName 以 时间+账号 生成唯一文件名，避免不同通话互相覆盖。
+func recordName(account string, started time.Time) string {
+	var b strings.Builder
+	for _, r := range account {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	name := b.String()
+	if name == "" {
+		name = "unknown"
+	}
+	return started.Format("20060102-150405.000000000") + "_" + name + ".json"
+}
+
 func (m *Manager) attachConn(sess *session, active *attempt, conn *calls.Conn) bool {
 	conn.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		if track != nil && track.Kind() == webrtc.RTPCodecTypeAudio {
+		if track == nil {
+			return
+		}
+		sess.mu.Lock()
+		active.trackSeen = true
+		sess.mu.Unlock()
+		m.logger.Info("收到远端音轨", zap.String("account", sess.account),
+			zap.String("kind", track.Kind().String()), zap.Uint32("ssrc", uint32(track.SSRC())))
+		if track.Kind() == webrtc.RTPCodecTypeAudio {
 			go m.readIncoming(sess, active, track)
 		}
 	})
@@ -538,6 +646,8 @@ func (m *Manager) attachConn(sess *session, active *attempt, conn *calls.Conn) b
 		active.connectedAt = time.Now()
 		sess.addEventLocked("connected", active.peer)
 		go m.segmentTicker(sess, active)
+		go m.keepaliveRTP(sess, active)
+		go m.greeting(sess, active)
 	})
 	for _, update := range pending {
 		if active.ctx.Err() != nil {
@@ -582,7 +692,17 @@ func (m *Manager) readIncoming(sess *session, active *attempt, track *webrtc.Tra
 	for active.ctx.Err() == nil {
 		packet, _, err := track.ReadRTP()
 		if err != nil {
+			if active.ctx.Err() == nil {
+				m.logger.Warn("读取远端 RTP 失败", zap.String("account", sess.account), zap.Error(err))
+			}
 			return
+		}
+		sess.mu.Lock()
+		active.inTotal++
+		first := active.inTotal == 1
+		sess.mu.Unlock()
+		if first {
+			m.logger.Info("收到远端首个 RTP 包", zap.String("account", sess.account), zap.Int("payload", len(packet.Payload)))
 		}
 		if len(packet.Payload) == 0 || len(packet.Payload) > 1500 {
 			continue
@@ -606,9 +726,16 @@ func (m *Manager) flushSegment(sess *session, active *attempt, final bool) {
 	active.segSeq++
 	seq := active.segSeq
 	sess.mu.Unlock()
+	stat := analyzeSegment(packets)
 	m.logger.Info("通话分段", zap.String("account", sess.account), zap.Int("seq", seq),
-		zap.Int("packets", len(packets)), zap.Bool("final", final))
-	if len(packets) < 10 || active.asrCtx.Err() != nil {
+		zap.Int("packets", len(packets)), zap.Int("有效包数", stat.Valid), zap.Bool("final", final))
+	if active.asrCtx.Err() != nil {
+		return
+	}
+	if !stat.speech() {
+		m.logger.Info("通话分段静音跳过ASR", zap.String("account", sess.account), zap.Int("seq", seq),
+			zap.Int("packets", stat.Packets), zap.Int("有效包数", stat.Valid),
+			zap.Float64("有效字节占比", stat.ratio()))
 		return
 	}
 	ctx, cancel := context.WithTimeout(active.asrCtx, 120*time.Second)
@@ -637,6 +764,7 @@ func (m *Manager) flushSegment(sess *session, active *attempt, final bool) {
 		active.transcripts = append(active.transcripts, transcript)
 	}
 	sess.mu.Unlock()
+	m.writeRecord(sess, active)
 	if transcript.Text == "" {
 		return
 	}
@@ -729,9 +857,7 @@ func (m *Manager) Speak(ctx context.Context, account, text, audioPath string) er
 		if err := active.ctx.Err(); err != nil {
 			return err
 		}
-		active.seq++
-		active.timestamp += 960
-		packet := &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: active.seq, Timestamp: active.timestamp, SSRC: conn.AudioSSRC()}, Payload: payload}
+		packet := active.nextRTPPacket(conn.AudioSSRC(), payload)
 		if err := track.WriteRTP(packet); err != nil {
 			return fmt.Errorf("写入通话音频失败")
 		}

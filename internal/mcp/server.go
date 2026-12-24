@@ -48,6 +48,7 @@ func NewServer(deps *Deps) *mcp.Server {
 	registerASRTools(s, deps)
 	registerStatsTools(s, deps)
 	registerWakeTools(s, deps)
+	registerCallTools(s, deps)
 	currentServer.Store(s)
 	return s
 }

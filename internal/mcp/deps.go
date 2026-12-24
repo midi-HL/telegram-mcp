@@ -9,6 +9,7 @@ import (
 
 	"github.com/midi-HL/telegram-mcp/internal/autoreply"
 	"github.com/midi-HL/telegram-mcp/internal/cache"
+	"github.com/midi-HL/telegram-mcp/internal/call"
 	"github.com/midi-HL/telegram-mcp/internal/config"
 	tgclient "github.com/midi-HL/telegram-mcp/internal/telegram"
 	"github.com/midi-HL/telegram-mcp/internal/trust"
@@ -28,6 +29,8 @@ type Deps struct {
 	AutoReply *autoreply.Engine
 	// Wake 是新消息唤醒 Agent 引擎（可为 nil）
 	Wake *wake.Engine
+	// Call 是语音通话管理器（可为 nil，此时 call 工具不可用）
+	Call *call.Manager
 
 	// 每个账号一个 resolver，延迟初始化
 	resolverMu sync.Mutex

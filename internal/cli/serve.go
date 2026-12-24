@@ -10,6 +10,7 @@ import (
 
 	"github.com/midi-HL/telegram-mcp/internal/autoreply"
 	"github.com/midi-HL/telegram-mcp/internal/cache"
+	"github.com/midi-HL/telegram-mcp/internal/call"
 	"github.com/midi-HL/telegram-mcp/internal/config"
 	tgmcp "github.com/midi-HL/telegram-mcp/internal/mcp"
 	tgclient "github.com/midi-HL/telegram-mcp/internal/telegram"
@@ -130,6 +131,11 @@ func (a *App) runServe(ctx context.Context, args []string) error {
 		Transport:    map[bool]string{true: "http", false: "stdio"}[*useHTTP],
 	})
 
+	var callManager *call.Manager
+	if cfg.Call.CallEnabled() {
+		callManager = call.New(cfg.Call, cfg.ASR, cfg.DataDir, a.Logger, wakeEngine)
+	}
+
 	deps := &tgmcp.Deps{
 		Config:         cfg,
 		Pool:           pool,
@@ -139,6 +145,7 @@ func (a *App) runServe(ctx context.Context, args []string) error {
 		Guard:          guard,
 		AutoReply:      autoReplyEngine,
 		Wake:           wakeEngine,
+		Call:           callManager,
 	}
 
 	// 统一账号激活逻辑：启动时已有账号与 Web 登录新增账号共用。

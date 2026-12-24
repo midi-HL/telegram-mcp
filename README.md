@@ -474,6 +474,24 @@ MCP SDK v1.8 默认协商 `2026-07-28` 协议，该版本**废弃 logging 且不
 
 ---
 
+## 语音通话（call 工具）
+
+基于 gotd `telegram/calls`（tgcalls v2 + WebRTC）的 1:1 语音通话，Agent 可主动拨打、接听、挂断，用 TTS 在通话中说话，对方语音自动 ASR 转写并经 wake 唤醒 Agent 回复。
+
+| action | 说明 |
+|---|---|
+| `start` | 发起通话，`chat` 为 @username 或数字用户 ID，可选 `account` |
+| `answer` | 接听当前来电 |
+| `hangup` | 挂断/拒接 |
+| `status` / `listen` | 通话状态、事件日志与对方语音转写 |
+| `speak` | `text` 经 TTS 播出，或 `audio_path` 播音频文件 |
+
+配置（config.json 的 `call` 段，均可选）：`enabled`（默认开）、`auto_answer`、`ring_timeout_sec`（默认 60）、`tts_command`（模板含 `{text}`/`{out}`，留空自动找 edge-tts）、`tts_voice`、`ffmpeg_path`、`asr_backend`（覆盖转写后端 sherpa/openai，本地与 API 可切换）、`segment_sec`（转写分段秒数，默认 8）、`ntfy_url`+`ntfy_topic`（未接听时发紧急推送降级叫醒）。
+
+依赖：ffmpeg（音频转 Opus）；TTS 需 edge-tts 或自备 `tts_command`；转写复用 `asr` 配置。已知限制：媒体走 P2P 直连 ICE，Telegram 自定义 reflector 中继未实现，双方都在严格 NAT 后可能接不通，此时走 ntfy 降级链。
+
+---
+
 <a id="mcp-stdio"></a>
 
 ## 接入 AI / Agent：stdio

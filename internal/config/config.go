@@ -128,6 +128,33 @@ func NormalizeWake(w *Wake) {
 	}
 }
 
+// Call 是语音通话（call 工具）的配置。
+type Call struct {
+	// Enabled 是否启用通话工具（默认 true；显式 false 关闭）。
+	Enabled *bool `json:"enabled,omitempty"`
+	// AutoAnswer 是否自动接听来电（默认 false）。
+	AutoAnswer bool `json:"auto_answer,omitempty"`
+	// RingTimeoutSec 拨号等待接听超时秒数（默认 60）。
+	RingTimeoutSec int `json:"ring_timeout_sec,omitempty"`
+	// TTSCommand 是把文本合成音频的命令模板，{text} 与 {out} 会被替换；
+	// 留空则自动查找 edge-tts。
+	TTSCommand string `json:"tts_command,omitempty"`
+	// TTSVoice 是 edge-tts 音色（默认 zh-CN-XiaoxiaoNeural）。
+	TTSVoice string `json:"tts_voice,omitempty"`
+	// FFmpegPath 是 ffmpeg 路径（空则自动查找）。
+	FFmpegPath string `json:"ffmpeg_path,omitempty"`
+	// ASRBackend 覆盖通话转写的 ASR 后端（sherpa/openai/none），空则用 ASR 配置。
+	ASRBackend string `json:"asr_backend,omitempty"`
+	// SegmentSec 入向语音分段转写秒数（默认 8）。
+	SegmentSec int `json:"segment_sec,omitempty"`
+	// NtfyURL / NtfyTopic：未接听降级紧急推送（空则不推送）。
+	NtfyURL   string `json:"ntfy_url,omitempty"`
+	NtfyTopic string `json:"ntfy_topic,omitempty"`
+}
+
+// CallEnabled 返回通话工具是否启用。
+func (c *Call) CallEnabled() bool { return c.Enabled == nil || *c.Enabled }
+
 // Config 是完整配置。
 type Config struct {
 	// DataDir 是数据根目录（session、缓存数据库、配置）。
@@ -142,6 +169,8 @@ type Config struct {
 	ASR ASR `json:"asr"`
 	// Wake 是新消息唤醒 Agent 的配置。
 	Wake Wake `json:"wake"`
+	// Call 是语音通话配置。
+	Call Call `json:"call,omitempty"`
 }
 
 // DefaultDataDir 返回平台默认数据目录。

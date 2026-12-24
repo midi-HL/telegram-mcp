@@ -2,6 +2,7 @@ package call
 
 import (
 	"context"
+	"strings"
 
 	"github.com/gotd/log"
 	"go.uber.org/zap"
@@ -22,11 +23,20 @@ func newGotdLogger(l *zap.Logger) log.Logger {
 }
 
 func (g *gotdLogger) Enabled(_ context.Context, level log.Level) bool {
+	// Debug 日志会被提升为 Info 输出，因此对 Debug 始终返回 true。
+	if level < log.LevelInfo {
+		return true
+	}
 	return g.l.Core().Enabled(zapLevel(level))
 }
 
 func (g *gotdLogger) Log(_ context.Context, level log.Level, msg string, attrs ...log.Attr) {
 	zlevel := zapLevel(level)
+	if level < log.LevelInfo {
+		// 将 gotd 的 Debug 日志提升为 Info，并加上统一前缀。
+		zlevel = zapcore.InfoLevel
+		msg = "gotd: " + msg
+	}
 	if !g.l.Core().Enabled(zlevel) {
 		return
 	}
@@ -52,6 +62,13 @@ func zapLevel(level log.Level) zapcore.Level {
 
 func appendGotdAttr(fields []zap.Field, a log.Attr) []zap.Field {
 	v := a.Value
+	if a.Key == "address" {
+		// 脱敏地址：reflector 地址标记为 reflector，其余标记为 ip，绝不输出原值。
+		if strings.Contains(v.String(), ".reflector") {
+			return append(fields, zap.String(a.Key, "reflector"))
+		}
+		return append(fields, zap.String(a.Key, "ip"))
+	}
 	switch v.Kind() {
 	case log.KindString:
 		return append(fields, zap.String(a.Key, v.String()))

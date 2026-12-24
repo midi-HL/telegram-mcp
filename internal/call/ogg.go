@@ -39,7 +39,7 @@ func parseOggOpusPackets(data []byte) ([][]byte, error) {
 	var packets [][]byte
 	var cur []byte
 	for len(data) > 0 {
-		if len(data) < 27 || string(data[:4]) != "OggS" {
+		if len(data) < 27 || string(data[:4]) != "OggS" || data[4] != 0 || (data[5]&1 != 0) != (len(cur) != 0) {
 			return nil, fmt.Errorf("无效的 Ogg 页头")
 		}
 		nSeg := int(data[26])
@@ -62,16 +62,18 @@ func parseOggOpusPackets(data []byte) ([][]byte, error) {
 		}
 		data = body[off:]
 	}
-	var out [][]byte
-	for _, p := range packets {
-		if bytes.HasPrefix(p, []byte("OpusHead")) || bytes.HasPrefix(p, []byte("OpusTags")) {
-			continue
-		}
-		if len(p) > 0 {
-			out = append(out, p)
+	if len(cur) != 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if len(packets) < 3 || len(packets[0]) < 19 || !bytes.HasPrefix(packets[0], []byte("OpusHead")) || !bytes.HasPrefix(packets[1], []byte("OpusTags")) {
+		return nil, fmt.Errorf("缺少 Ogg Opus 头或音频包")
+	}
+	for _, packet := range packets[2:] {
+		if len(packet) == 0 {
+			return nil, fmt.Errorf("空 Opus 音频包")
 		}
 	}
-	return out, nil
+	return packets[2:], nil
 }
 
 // buildOggOpus 把 Opus 包（假定 20ms/包、48kHz）封装为 Ogg Opus。
@@ -105,16 +107,16 @@ func buildOggOpus(packets [][]byte) []byte {
 		binary.LittleEndian.PutUint32(b[22:26], crc)
 		buf.Write(b)
 	}
-	// OpusHead: version1, 1声道, pre-skip 312, 48000, gain0, mapping0
 	head := []byte("OpusHead")
-	head = append(head, 1, 1, 0x38, 0x01, 0x80, 0xbb, 0x00, 0x00, 0x00, 0x00, 0)
+	head = append(head, 1, 1, 0, 0, 0x80, 0xbb, 0x00, 0x00, 0x00, 0x00, 0)
 	writePage(0x02, 0, head)
 	tags := []byte("OpusTags")
-	tags = append(tags, 6, 0, 0, 0)
-	tags = append(tags, []byte("tgmcp")...)
+	const vendor = "tgmcp"
+	tags = binary.LittleEndian.AppendUint32(tags, uint32(len(vendor)))
+	tags = append(tags, vendor...)
 	tags = append(tags, 0, 0, 0, 0)
 	writePage(0x00, 0, tags)
-	granule := uint64(312)
+	granule := uint64(0)
 	for i, p := range packets {
 		granule += 960 // 20ms @48k
 		ht := byte(0)

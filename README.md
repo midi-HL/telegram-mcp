@@ -486,7 +486,9 @@ MCP SDK v1.8 默认协商 `2026-07-28` 协议，该版本**废弃 logging 且不
 | `status` / `listen` | 通话状态、事件日志与对方语音转写 |
 | `speak` | `text` 经 TTS 播出，或 `audio_path` 播音频文件 |
 
-配置（config.json 的 `call` 段，均可选）：`enabled`（默认开）、`auto_answer`、`ring_timeout_sec`（默认 60）、`tts_command`（模板含 `{text}`/`{out}`，留空自动找 edge-tts）、`tts_voice`、`ffmpeg_path`、`asr_backend`（覆盖转写后端 sherpa/openai，本地与 API 可切换）、`segment_sec`（转写分段秒数，默认 8）、`ntfy_url`+`ntfy_topic`（未接听时发紧急推送降级叫醒）。
+配置（config.json 的 `call` 段，均可选）：`enabled`（默认开）、`auto_answer`、`ring_timeout_sec`（默认 60）、`tts_command`（模板含 `{text}`/`{out}`，留空自动找 edge-tts）、`tts_voice`、`ffmpeg_path`、`asr_backend`（覆盖转写后端 sherpa/openai，本地与 API 可切换）、`segment_sec`（转写分段秒数，默认 8）、`greeting_text`（接通后自动 TTS 播一次的开场白）、`ntfy_url`+`ntfy_topic`（未接听时发紧急推送降级叫醒）。
+
+通话记录：每通电话的转写与事件会落盘到 `<data_dir>/calls/` 下的 JSON 文件，供事后追溯；TTS 临时音频在 `<data_dir>/call-tts/`。
 
 依赖：ffmpeg（音频转 Opus）；TTS 需 edge-tts 或自备 `tts_command`；转写复用 `asr` 配置。已知限制：媒体走 P2P 直连 ICE，Telegram 自定义 reflector 中继未实现，双方都在严格 NAT 后可能接不通，此时走 ntfy 降级链。
 
@@ -703,7 +705,9 @@ tgmcp <command> [flags]
     "sender_ids": [],
     "webhook_url": "",
     "webhook_token": "",
-    "prompt": ""
+    "prompt": "",
+    "target": "",
+    "targets": []
   }
 }
 ```

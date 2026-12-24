@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -174,5 +175,86 @@ func TestEncodeOpusWithFFmpeg(t *testing.T) {
 	decode.Stdin = bytes.NewReader(ogg)
 	if output, err := decode.CombinedOutput(); err != nil {
 		t.Fatalf("decode: %v %s", err, output)
+	}
+}
+
+func TestCallRecordPersist(t *testing.T) {
+	dir := t.TempDir()
+	m := New(config.Call{}, config.ASR{}, dir, nil, nil)
+	owner := &tgclient.Account{Name: "main/acct"}
+	m.Activate(t.Context(), owner)
+	sess := m.lookup("main/acct", owner)
+	if sess == nil {
+		t.Fatal("session 缺失")
+	}
+	sess.mu.Lock()
+	active := m.beginLocked(sess, StateDialing, "@peer", 42)
+	sess.addEventLocked("dialing", "@peer")
+	sess.mu.Unlock()
+	if active == nil {
+		t.Fatal("beginLocked 失败")
+	}
+
+	sess.mu.Lock()
+	active.state = StateConnected
+	active.connectedAt = time.Now()
+	active.inTotal = 123
+	active.trackSeen = true
+	sess.addEventLocked("connected", "@peer")
+	active.transcripts = append(active.transcripts,
+		Transcript{Time: time.Now(), Seq: 1, Text: "你好", Backend: "sherpa"},
+		Transcript{Time: time.Now(), Seq: 1, Text: "[回复] 嗨"})
+	sess.mu.Unlock()
+	m.writeRecord(sess, active)
+
+	callsDir := filepath.Join(dir, "calls")
+	entries, err := os.ReadDir(callsDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("期望单个记录文件 err=%v n=%d", err, len(entries))
+	}
+	path := filepath.Join(callsDir, entries[0].Name())
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("文件权限异常 %v %v", info, err)
+	}
+	if dinfo, err := os.Stat(callsDir); err != nil || dinfo.Mode().Perm() != 0700 {
+		t.Fatalf("目录权限异常 %v %v", dinfo, err)
+	}
+
+	var rec CallRecord
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Account != "main/acct" || rec.Peer != "@peer" || rec.PeerID != 42 {
+		t.Fatalf("基础字段错误 %+v", rec)
+	}
+	if rec.State != StateConnected || rec.InPacketsTotal != 123 || !rec.TrackReceived {
+		t.Fatalf("状态字段错误 %+v", rec)
+	}
+	if rec.ConnectedAt == nil || rec.EndedAt != nil {
+		t.Fatalf("时间字段错误 connected=%v ended=%v", rec.ConnectedAt, rec.EndedAt)
+	}
+	if len(rec.Transcripts) != 2 || rec.Transcripts[1].Text != "[回复] 嗨" || rec.Transcripts[0].Backend != "sherpa" {
+		t.Fatalf("转写字段错误 %+v", rec.Transcripts)
+	}
+
+	m.finish(sess, active, StateEnded, false)
+	entries2, err := os.ReadDir(callsDir)
+	if err != nil || len(entries2) != 1 || entries2[0].Name() != entries[0].Name() {
+		t.Fatalf("增量覆盖应保持同一文件 err=%v %v", entries2, err)
+	}
+	data2, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec2 CallRecord
+	if err := json.Unmarshal(data2, &rec2); err != nil {
+		t.Fatal(err)
+	}
+	if rec2.State != StateEnded || rec2.EndedAt == nil {
+		t.Fatalf("结束记录错误 state=%s ended=%v", rec2.State, rec2.EndedAt)
 	}
 }

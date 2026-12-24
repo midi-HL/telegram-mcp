@@ -608,7 +608,7 @@ func (m *Manager) flushSegment(sess *session, active *attempt) {
 	transcript := Transcript{Time: time.Now()}
 	if err != nil || result == nil {
 		transcript.Error = "通话 ASR 失败"
-		m.logger.Warn("通话 ASR 失败", zap.String("account", sess.account))
+		m.logger.Warn("通话 ASR 失败", zap.String("account", sess.account), zap.Error(err))
 	} else {
 		transcript.Text = strings.TrimSpace(result.Text)
 		transcript.Backend = result.Backend

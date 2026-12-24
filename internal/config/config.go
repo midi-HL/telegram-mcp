@@ -41,6 +41,7 @@ type ASR struct {
 	APIKey   string `json:"api_key,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
 	Language string `json:"language,omitempty"`
+	Model    string `json:"model,omitempty"`
 	// FFmpegPath 是 ffmpeg 路径（空则自动查找），用于把 Ogg/Opus 转成 WAV
 	FFmpegPath string `json:"ffmpeg_path,omitempty"`
 	// NumThreads 是 sherpa 的 CPU 线程数（0 则默认 2）

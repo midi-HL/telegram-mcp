@@ -635,7 +635,7 @@ func (m *Manager) transcribe(ctx context.Context, ogg []byte) (*asr.Result, erro
 		Backend: backend, CLIPath: cfg.ResolveCLIPath(),
 		ModelDir: cfg.ResolveModelDir(m.dataDir), FFmpegPath: m.ffmpeg(),
 		NumThreads: cfg.NumThreads, APIKey: cfg.APIKey,
-		Endpoint: cfg.Endpoint, Language: cfg.Language,
+		Endpoint: cfg.Endpoint, Language: cfg.Language, Model: cfg.Model,
 	})
 	if err != nil {
 		return nil, err

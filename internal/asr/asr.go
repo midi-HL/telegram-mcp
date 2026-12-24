@@ -36,7 +36,7 @@ type Transcriber interface {
 
 // Config 是 ASR 配置。
 type Config struct {
-	Backend  string
+	Backend string
 	// sherpa 相关
 	CLIPath    string
 	ModelDir   string
@@ -46,6 +46,7 @@ type Config struct {
 	APIKey   string
 	Endpoint string
 	Language string
+	Model    string
 }
 
 // New 按配置创建转写器。
@@ -74,7 +75,7 @@ func New(cfg Config) (Transcriber, error) {
 		if ep == "" {
 			ep = "https://api.openai.com/v1/audio/transcriptions"
 		}
-		return &OpenAI{APIKey: cfg.APIKey, Endpoint: ep, Language: cfg.Language}, nil
+		return &OpenAI{APIKey: cfg.APIKey, Endpoint: ep, Language: cfg.Language, Model: cfg.Model}, nil
 	case "native":
 		return &Native{}, nil
 	default:
@@ -110,7 +111,6 @@ func (n *Native) Transcribe(ctx context.Context, audio []byte, mime string) (*Re
 		Note:        fmt.Sprintf("音频 %d 字节，已转 base64（需模型支持音频输入）", len(audio)),
 	}, nil
 }
-
 
 func truncate(s string, n int) string {
 	r := []rune(s)

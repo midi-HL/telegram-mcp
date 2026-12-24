@@ -146,9 +146,11 @@ func (m *Manager) segmentDur() time.Duration {
 func (m *Manager) Register(acc *tgclient.Account) {
 	dispatcher := acc.Dispatcher()
 	dispatcher.OnPhoneCall(func(ctx context.Context, _ tg.Entities, update *tg.UpdatePhoneCall) error {
+		m.logger.Info("收到通话更新", zap.String("account", acc.Name), zap.String("type", fmt.Sprintf("%T", update.PhoneCall)))
 		if sess := m.lookup(acc.Name, acc); sess != nil {
 			return m.handleUpdate(ctx, sess, update)
 		}
+		m.logger.Warn("通话更新无活跃 session，已忽略", zap.String("account", acc.Name))
 		return nil
 	})
 	dispatcher.OnPhoneCallSignalingData(func(ctx context.Context, _ tg.Entities, update *tg.UpdatePhoneCallSignalingData) error {
@@ -186,6 +188,30 @@ func (m *Manager) Activate(ctx context.Context, acc *tgclient.Account) {
 		m.retire(previous)
 	}
 	context.AfterFunc(ctx, func() { m.retire(sess) })
+	// Telegram 只把来电推送给在线设备；gotd 会话默认离线时手机响铃但本端收不到
+	// UpdatePhoneCall。保持在线状态心跳。
+	go func() {
+		setOnline := func() {
+			if acc.API() == nil {
+				return
+			}
+			_, err := acc.API().AccountUpdateStatus(ctx, false)
+			if err != nil && ctx.Err() == nil {
+				m.logger.Warn("设置在线状态失败", zap.String("account", acc.Name), zap.Error(err))
+			}
+		}
+		setOnline()
+		t := time.NewTicker(60 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				setOnline()
+			}
+		}
+	}()
 }
 
 func (m *Manager) retire(sess *session) {

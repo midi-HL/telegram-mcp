@@ -88,6 +88,7 @@ func (m *Manager) autoReplySegment(sess *session, active *attempt, seq int, text
 	active.history = append(active.history, chatMsg{Role: "assistant", Content: reply})
 	active.transcripts = append(active.transcripts, Transcript{Time: time.Now(), Text: "[回复] " + reply, Seq: seq})
 	sess.mu.Unlock()
+	m.writeRecord(sess, active)
 	if err := m.Speak(active.ctx, sess.account, reply, ""); err != nil {
 		m.logger.Warn("自动回复播出失败", zap.Error(err))
 	}

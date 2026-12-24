@@ -134,6 +134,9 @@ func resolveInputUser(ctx context.Context, deps *Deps, account, chat string) (tg
 			return nil, 0, err
 		}
 		self := acc.Self()
+		if self == nil {
+			return nil, 0, fmt.Errorf("账号 %q 尚未就绪", account)
+		}
 		return &tg.InputUser{UserID: self.ID, AccessHash: self.AccessHash}, self.ID, nil
 	default:
 		if id, err := strconv.ParseInt(strings.TrimSpace(chat), 10, 64); err == nil {

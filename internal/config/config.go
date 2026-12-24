@@ -146,11 +146,26 @@ type Call struct {
 	FFmpegPath string `json:"ffmpeg_path,omitempty"`
 	// ASRBackend 覆盖通话转写的 ASR 后端（sherpa/openai/none），空则用 ASR 配置。
 	ASRBackend string `json:"asr_backend,omitempty"`
-	// SegmentSec 入向语音分段转写秒数（默认 8）。
+	// TTSURL 是 ncp-tts HTTP API 地址（如 http://127.0.0.1:8000），
+	// 配置后优先 POST /v1/audio/speech 合成，失败回退 edge-tts。
+	TTSURL string `json:"tts_url,omitempty"`
+	// AutoReply 通话内自动回复（分段ASR→LLM→TTS闭环）。
+	AutoReply AutoReply `json:"auto_reply,omitempty"`
+	// SegmentSec 入向语音分段转写秒数（默认 5）。
 	SegmentSec int `json:"segment_sec,omitempty"`
 	// NtfyURL / NtfyTopic：未接听降级紧急推送（空则不推送）。
 	NtfyURL   string `json:"ntfy_url,omitempty"`
 	NtfyTopic string `json:"ntfy_topic,omitempty"`
+}
+
+// AutoReply 是通话自动回复配置（OpenAI 兼容 chat completions）。
+type AutoReply struct {
+	Enabled      bool   `json:"enabled,omitempty"`
+	Endpoint     string `json:"endpoint,omitempty"`
+	APIKey       string `json:"api_key,omitempty"`
+	Model        string `json:"model,omitempty"`
+	SystemPrompt string `json:"system_prompt,omitempty"`
+	MaxTokens    int    `json:"max_tokens,omitempty"`
 }
 
 // CallEnabled 返回通话工具是否启用。

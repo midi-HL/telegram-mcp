@@ -46,10 +46,12 @@ const (
 
 // Transcript 是一段对方语音转写。
 type Transcript struct {
-	Time    time.Time `json:"time"`
-	Text    string    `json:"text"`
-	Backend string    `json:"backend,omitempty"`
-	Error   string    `json:"error,omitempty"`
+	Time       time.Time `json:"time"`
+	Seq        int       `json:"seq,omitempty"`
+	Incomplete bool      `json:"incomplete,omitempty"`
+	Text       string    `json:"text"`
+	Backend    string    `json:"backend,omitempty"`
+	Error      string    `json:"error,omitempty"`
 }
 
 // Event 是一条通话事件日志。
@@ -108,6 +110,10 @@ type attempt struct {
 	timestamp   uint32
 	inPackets   [][]byte
 	speaking    bool
+	segSeq      int
+	history     []chatMsg
+	speakMu     sync.Mutex
+	echoUntil   time.Time
 	outgoing    bool
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -140,7 +146,7 @@ func (m *Manager) segmentDur() time.Duration {
 	if m.cfg.SegmentSec > 0 && m.cfg.SegmentSec <= 30 {
 		return time.Duration(m.cfg.SegmentSec) * time.Second
 	}
-	return 8 * time.Second
+	return 5 * time.Second
 }
 
 func (m *Manager) Register(acc *tgclient.Account) {
@@ -562,10 +568,10 @@ func (m *Manager) segmentTicker(sess *session, active *attempt) {
 	for {
 		select {
 		case <-active.ctx.Done():
-			m.flushSegment(sess, active)
+			m.flushSegment(sess, active, true)
 			return
 		case <-ticker.C:
-			m.flushSegment(sess, active)
+			m.flushSegment(sess, active, false)
 		}
 	}
 }
@@ -582,6 +588,10 @@ func (m *Manager) readIncoming(sess *session, active *attempt, track *webrtc.Tra
 			continue
 		}
 		sess.mu.Lock()
+		if time.Now().Before(active.echoUntil) {
+			sess.mu.Unlock()
+			continue
+		}
 		if active.ctx.Err() == nil && len(active.inPackets) < 1500 {
 			active.inPackets = append(active.inPackets, bytes.Clone(packet.Payload))
 		}
@@ -589,30 +599,37 @@ func (m *Manager) readIncoming(sess *session, active *attempt, track *webrtc.Tra
 	}
 }
 
-func (m *Manager) flushSegment(sess *session, active *attempt) {
+func (m *Manager) flushSegment(sess *session, active *attempt, final bool) {
 	sess.mu.Lock()
 	packets := active.inPackets
 	active.inPackets = nil
+	active.segSeq++
+	seq := active.segSeq
 	sess.mu.Unlock()
+	m.logger.Info("通话分段", zap.String("account", sess.account), zap.Int("seq", seq),
+		zap.Int("packets", len(packets)), zap.Bool("final", final))
 	if len(packets) < 10 || active.asrCtx.Err() != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(active.asrCtx, 120*time.Second)
 	defer cancel()
+	start := time.Now()
 	result, err := m.transcribe(ctx, buildOggOpus(packets))
 	sess.mu.Lock()
 	if sess.current != active || active.asrCtx.Err() != nil {
 		sess.mu.Unlock()
 		return
 	}
-	transcript := Transcript{Time: time.Now()}
+	transcript := Transcript{Time: time.Now(), Seq: seq, Incomplete: !final}
 	if err != nil || result == nil {
 		transcript.Error = "通话 ASR 失败"
-		m.logger.Warn("通话 ASR 失败", zap.String("account", sess.account), zap.Error(err))
+		m.logger.Warn("通话 ASR 失败", zap.String("account", sess.account), zap.Int("seq", seq), zap.Error(err))
 	} else {
 		transcript.Text = strings.TrimSpace(result.Text)
 		transcript.Backend = result.Backend
 	}
+	m.logger.Info("通话转写", zap.String("account", sess.account), zap.Int("seq", seq),
+		zap.Duration("asr_dur", time.Since(start)), zap.String("text", truncateRunes(transcript.Text, 80)))
 	if transcript.Text != "" || transcript.Error != "" {
 		if len(active.transcripts) >= 100 {
 			active.transcripts = active.transcripts[1:]
@@ -620,9 +637,18 @@ func (m *Manager) flushSegment(sess *session, active *attempt) {
 		active.transcripts = append(active.transcripts, transcript)
 	}
 	sess.mu.Unlock()
-	if transcript.Text != "" && m.wake != nil && ctx.Err() == nil {
-		m.wake.Handle(ctx, wake.Event{Account: sess.account, ChatID: active.peerID, SenderID: active.peerID, Sender: active.peer, Text: "[Telegram 通话转写] " + transcript.Text + "（回复请用 call 工具 speak 播出）"})
+	if transcript.Text == "" {
+		return
 	}
+	if m.wake != nil && ctx.Err() == nil {
+		mark := "不完整，后续还有"
+		if final {
+			mark = "完整"
+		}
+		m.wake.Handle(ctx, wake.Event{Account: sess.account, ChatID: active.peerID, SenderID: active.peerID, Sender: active.peer,
+			Text: fmt.Sprintf("[Telegram 通话转写 第%d段/%s] %s（回复请用 call 工具 speak 播出）", seq, mark, transcript.Text)})
+	}
+	go m.autoReplySegment(sess, active, seq, transcript.Text, final)
 }
 
 func (m *Manager) transcribe(ctx context.Context, ogg []byte) (*asr.Result, error) {
@@ -655,14 +681,21 @@ func (m *Manager) Speak(ctx context.Context, account, text, audioPath string) er
 		sess.mu.Unlock()
 		return fmt.Errorf("通话未接通")
 	}
-	if active.speaking {
-		sess.mu.Unlock()
-		return fmt.Errorf("正在播出上一段语音")
-	}
 	conn := active.conn
-	active.speaking = true
 	sess.mu.Unlock()
-	defer func() { sess.mu.Lock(); active.speaking = false; sess.mu.Unlock() }()
+	active.speakMu.Lock()
+	defer active.speakMu.Unlock()
+	sess.mu.Lock()
+	active.speaking = true
+	active.echoUntil = time.Now().Add(2 * time.Minute)
+	sess.mu.Unlock()
+	defer func() {
+		sess.mu.Lock()
+		active.speaking = false
+		active.echoUntil = time.Now().Add(1 * time.Second)
+		active.inPackets = nil
+		sess.mu.Unlock()
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(active.ctx, cancel)
@@ -802,6 +835,16 @@ func (m *Manager) tts(ctx context.Context, text string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	if m.cfg.TTSURL != "" && m.cfg.TTSCommand == "" {
+		if err := m.ttsViaURL(ctx, text, out); err == nil {
+			if info, err := os.Lstat(out); err == nil && info.Size() > 0 {
+				success = true
+				return out, nil
+			}
+		} else {
+			m.logger.Warn("ncp-tts 失败，回退 edge-tts", zap.Error(err))
+		}
+	}
 	var cmd *exec.Cmd
 	if m.cfg.TTSCommand != "" {
 		cmd = exec.CommandContext(ctx, "sh", "-c", ttsTemplate(m.cfg.TTSCommand), "tts", text, out)

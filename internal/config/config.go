@@ -94,6 +94,17 @@ type Wake struct {
 	FolderIDs []int `json:"folder_ids,omitempty"`
 	// SenderIDs 是发送者白名单；非空时额外要求发送者命中。
 	SenderIDs []int64 `json:"sender_ids,omitempty"`
+	// Target 只唤醒会话名（clientInfo.name）匹配的单个目标；大小写不敏感子串匹配。
+	// 为空时不按会话名过滤（保持旧的广播行为）。
+	Target string `json:"target,omitempty"`
+	// Targets 按会话名精确指定启用/禁用的唤醒目标，非空时优先于 Target。
+	Targets []WakeTarget `json:"targets,omitempty"`
+}
+
+// WakeTarget 是一个命名的唤醒目标（对应一个 MCP 会话的 clientInfo.name）。
+type WakeTarget struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
 }
 
 // DefaultWake 返回唤醒配置的默认值。
@@ -153,6 +164,8 @@ type Call struct {
 	AutoReply AutoReply `json:"auto_reply,omitempty"`
 	// SegmentSec 入向语音分段转写秒数（默认 5）。
 	SegmentSec int `json:"segment_sec,omitempty"`
+	// GreetingText 非空时，接通后自动 Speak 一次作为开场白。
+	GreetingText string `json:"greeting_text,omitempty"`
 	// NtfyURL / NtfyTopic：未接听降级紧急推送（空则不推送）。
 	NtfyURL   string `json:"ntfy_url,omitempty"`
 	NtfyTopic string `json:"ntfy_topic,omitempty"`

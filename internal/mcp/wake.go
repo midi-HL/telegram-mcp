@@ -6,12 +6,14 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/midi-HL/telegram-mcp/internal/config"
 )
 
 // WakeInput 是 wake 工具的输入。
 type WakeInput struct {
 	// Action: status / on / off / config / test / pending / ack
-	Action string `json:"action" jsonschema:"status|on|off|config|test|pending|ack"`
+	Action string `json:"action" jsonschema:"status|on|off|config|test|pending|ack|target_on|target_off"`
 	Mode   string `json:"mode,omitempty" jsonschema:"notify|sampling|webhook|all"`
 	// Enabled 用于 config action。
 	Enabled *bool `json:"enabled,omitempty" jsonschema:"enable or disable wake"`
@@ -26,6 +28,11 @@ type WakeInput struct {
 	ChatIDs   []int64 `json:"chat_ids,omitempty"`
 	FolderIDs []int   `json:"folder_ids,omitempty"`
 	SenderIDs []int64 `json:"sender_ids,omitempty"`
+	// Target / Targets 用于 config action：按会话名过滤唤醒目标。
+	Target  string              `json:"target,omitempty"`
+	Targets []config.WakeTarget `json:"targets,omitempty"`
+	// Name 用于 target_on/target_off；缺省用调用方的 clientInfo.name。
+	Name string `json:"name,omitempty"`
 	// Text 用于 test action。
 	Text string `json:"text,omitempty"`
 }
@@ -45,11 +52,11 @@ func registerWakeTools(s *mcp.Server, deps *Deps) {
 		Description: "新消息唤醒 Agent：status 查询 / on off 开关 / config 配置 / test 测试 / pending 查看待读 / ack 清空待读",
 		Annotations: &mcp.ToolAnnotations{Title: "Agent 唤醒", ReadOnlyHint: false},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in WakeInput) (*mcp.CallToolResult, WakeOutput, error) {
-		return handleWake(ctx, deps, in)
+		return handleWake(ctx, deps, req, in)
 	})
 }
 
-func handleWake(ctx context.Context, deps *Deps, in WakeInput) (*mcp.CallToolResult, WakeOutput, error) {
+func handleWake(ctx context.Context, deps *Deps, req *mcp.CallToolRequest, in WakeInput) (*mcp.CallToolResult, WakeOutput, error) {
 	out := WakeOutput{Action: in.Action}
 	if deps.Wake == nil {
 		out.Message = "唤醒引擎未初始化"
@@ -113,6 +120,12 @@ func handleWake(ctx context.Context, deps *Deps, in WakeInput) (*mcp.CallToolRes
 		if in.SenderIDs != nil {
 			cfg.SenderIDs = append([]int64(nil), in.SenderIDs...)
 		}
+		if in.Target != "" {
+			cfg.Target = in.Target
+		}
+		if in.Targets != nil {
+			cfg.Targets = append([]config.WakeTarget(nil), in.Targets...)
+		}
 		deps.Wake.UpdateConfig(cfg)
 		if deps.Config != nil {
 			deps.Config.Wake = cfg
@@ -137,8 +150,54 @@ func handleWake(ctx context.Context, deps *Deps, in WakeInput) (*mcp.CallToolRes
 		n := deps.Wake.Ack()
 		out.OK = true
 		out.Message = fmt.Sprintf("已清空 %d 条待读", n)
+	case "target_on", "target_off":
+		name := strings.TrimSpace(in.Name)
+		if name == "" {
+			name = callerName(req)
+		}
+		if name == "" {
+			out.Message = "无法确定目标会话名：请传入 name"
+			return nil, out, nil
+		}
+		cfg := deps.Wake.Config()
+		on := in.Action == "target_on"
+		cfg.Targets = setTarget(cfg.Targets, name, on)
+		deps.Wake.UpdateConfig(cfg)
+		if deps.Config != nil {
+			deps.Config.Wake = cfg
+		}
+		out.OK = true
+		out.Data = deps.Wake.Stats()
+		if on {
+			out.Message = fmt.Sprintf("已开启目标 %q（当前进程生效）", name)
+		} else {
+			out.Message = fmt.Sprintf("已关闭目标 %q（当前进程生效）", name)
+		}
 	default:
-		out.Message = fmt.Sprintf("未知 action %q（status/on/off/config/test/pending/ack）", in.Action)
+		out.Message = fmt.Sprintf("未知 action %q（status/on/off/config/test/pending/ack/target_on/target_off）", in.Action)
 	}
 	return nil, out, nil
+}
+
+// callerName 返回发起本次调用的 MCP 会话的 clientInfo.name。
+func callerName(req *mcp.CallToolRequest) string {
+	if req == nil || req.Session == nil {
+		return ""
+	}
+	p := req.Session.InitializeParams()
+	if p == nil || p.ClientInfo == nil {
+		return ""
+	}
+	return p.ClientInfo.Name
+}
+
+// setTarget 在列表中设置某会话名的开关（大小写不敏感去重），不存在则追加。
+func setTarget(list []config.WakeTarget, name string, enabled bool) []config.WakeTarget {
+	for i := range list {
+		if strings.EqualFold(list[i].Name, name) {
+			list[i].Enabled = enabled
+			return list
+		}
+	}
+	return append(list, config.WakeTarget{Name: name, Enabled: enabled})
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram/calls"
 	"github.com/gotd/td/tg"
 	"github.com/pion/rtp"
@@ -83,24 +85,36 @@ type Manager struct {
 }
 
 type session struct {
-	account  string
-	client   *calls.Client
-	conn     *calls.Conn
-	incoming *calls.IncomingCall
+	account string
+	owner   *tgclient.Account
+	ctx     context.Context
+	mu      sync.Mutex
+	current *attempt
+	events  []Event
+}
 
-	mu          sync.Mutex
+type attempt struct {
+	client      *calls.Client
+	conn        *calls.Conn
+	incoming    *calls.IncomingCall
+	input       tg.InputPhoneCall
 	state       State
 	peer        string
 	peerID      int64
-	startedAt   *time.Time
-	connectedAt *time.Time
+	startedAt   time.Time
+	connectedAt time.Time
 	transcripts []Transcript
-	events      []Event
 	seq         uint16
 	timestamp   uint32
 	inPackets   [][]byte
-	segStarted  time.Time
 	speaking    bool
+	outgoing    bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	asrCtx      context.Context
+	stopASR     context.CancelFunc
+	timer       *time.Timer
+	pending     []*tg.UpdatePhoneCallSignalingData
 }
 
 // New 创建通话管理器。wake 可为 nil。
@@ -110,52 +124,95 @@ func New(cfg config.Call, asrCfg config.ASR, dataDir string, logger *zap.Logger,
 	}
 	return &Manager{
 		cfg: cfg, asrCfg: asrCfg, dataDir: dataDir, logger: logger,
-		wake: wakeEngine, http: &http.Client{Timeout: 10 * time.Second},
+		wake: wakeEngine, http: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		sessions: make(map[string]*session),
 	}
 }
 
 func (m *Manager) ringTimeout() time.Duration {
-	if m.cfg.RingTimeoutSec > 0 {
+	if m.cfg.RingTimeoutSec > 0 && int64(m.cfg.RingTimeoutSec) <= (1<<63-1)/int64(time.Second) {
 		return time.Duration(m.cfg.RingTimeoutSec) * time.Second
 	}
 	return 60 * time.Second
 }
 
 func (m *Manager) segmentDur() time.Duration {
-	if m.cfg.SegmentSec > 0 {
+	if m.cfg.SegmentSec > 0 && m.cfg.SegmentSec <= 30 {
 		return time.Duration(m.cfg.SegmentSec) * time.Second
 	}
 	return 8 * time.Second
 }
 
-// ensureSession 为账号创建 calls.Client 并注册到 dispatcher（每账号一次）。
-func (m *Manager) ensureSession(acc *tgclient.Account, account string) *session {
+func (m *Manager) Register(acc *tgclient.Account) {
+	dispatcher := acc.Dispatcher()
+	dispatcher.OnPhoneCall(func(ctx context.Context, _ tg.Entities, update *tg.UpdatePhoneCall) error {
+		if sess := m.lookup(acc.Name, acc); sess != nil {
+			return m.handleUpdate(ctx, sess, update)
+		}
+		return nil
+	})
+	dispatcher.OnPhoneCallSignalingData(func(ctx context.Context, _ tg.Entities, update *tg.UpdatePhoneCallSignalingData) error {
+		sess := m.lookup(acc.Name, acc)
+		if sess == nil {
+			return nil
+		}
+		sess.mu.Lock()
+		active := sess.current
+		if active == nil || active.ctx.Err() != nil || active.input.ID != update.PhoneCallID {
+			sess.mu.Unlock()
+			return nil
+		}
+		if active.conn == nil {
+			if active.incoming == nil && len(active.pending) < 64 && len(update.Data) <= 65536 {
+				copied := *update
+				copied.Data = bytes.Clone(update.Data)
+				active.pending = append(active.pending, &copied)
+			}
+			sess.mu.Unlock()
+			return nil
+		}
+		sess.mu.Unlock()
+		return active.client.HandleSignalingData(ctx, update)
+	})
+}
+
+func (m *Manager) Activate(ctx context.Context, acc *tgclient.Account) {
+	sess := &session{account: acc.Name, owner: acc, ctx: ctx}
+	m.mu.Lock()
+	previous := m.sessions[acc.Name]
+	m.sessions[acc.Name] = sess
+	m.mu.Unlock()
+	if previous != nil {
+		m.retire(previous)
+	}
+	context.AfterFunc(ctx, func() { m.retire(sess) })
+}
+
+func (m *Manager) retire(sess *session) {
+	m.mu.Lock()
+	if m.sessions[sess.account] == sess {
+		delete(m.sessions, sess.account)
+	}
+	m.mu.Unlock()
+	sess.mu.Lock()
+	active := sess.current
+	if active != nil {
+		active.stopASR()
+	}
+	sess.mu.Unlock()
+	if active != nil {
+		_ = m.finish(sess, active, StateEnded, false)
+	}
+}
+
+func (m *Manager) lookup(account string, owner *tgclient.Account) *session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s, ok := m.sessions[account]; ok {
-		return s
+	sess := m.sessions[account]
+	if sess == nil || sess.ctx.Err() != nil || (owner != nil && sess.owner != owner) {
+		return nil
 	}
-	s := &session{account: account, state: StateIdle, seq: uint16(rand.Intn(60000)), timestamp: rand.Uint32()}
-	cl := calls.NewClient(acc.API(), calls.Options{})
-	s.client = cl
-	cl.OnIncoming(func(in *calls.IncomingCall) {
-		s.mu.Lock()
-		s.incoming = in
-		s.peerID = in.UserID()
-		s.state = StateRinging
-		now := time.Now()
-		s.startedAt = &now
-		s.addEventLocked("incoming", "收到来电")
-		s.mu.Unlock()
-		m.logger.Info("收到 Telegram 来电", zap.String("account", account))
-		if m.cfg.AutoAnswer {
-			go func() { _ = m.Answer(context.Background(), acc, account) }()
-		}
-	})
-	cl.Register(*acc.Dispatcher())
-	m.sessions[account] = s
-	return s
+	return sess
 }
 
 func (s *session) addEventLocked(kind, detail string) {
@@ -165,200 +222,380 @@ func (s *session) addEventLocked(kind, detail string) {
 	}
 }
 
-func (s *session) setState(st State, detail string) {
-	s.mu.Lock()
-	s.state = st
-	s.addEventLocked(string(st), detail)
-	s.mu.Unlock()
-}
-
-// Start 向 user 发起通话。peerLabel 仅用于状态展示。
-func (m *Manager) Start(ctx context.Context, acc *tgclient.Account, account string, user tg.InputUserClass, peerLabel string, peerID int64) (*Status, error) {
-	s := m.ensureSession(acc, account)
-	s.mu.Lock()
-	if s.state == StateDialing || s.state == StateConnected || s.state == StateRinging {
-		st := s.state
-		s.mu.Unlock()
-		return nil, fmt.Errorf("账号 %s 已有通话进行中（%s），先 hangup", account, st)
-	}
-	now := time.Now()
-	s.state = StateDialing
-	s.peer = peerLabel
-	s.peerID = peerID
-	s.startedAt = &now
-	s.connectedAt = nil
-	s.transcripts = nil
-	s.addEventLocked("dialing", peerLabel)
-	s.mu.Unlock()
-
-	// 异步拨号：MCP 调用立即返回 dialing，接通/超时经 status 查询，
-	// 避免响铃等待超过 MCP 客户端超时。
-	go func() {
-		reqCtx, cancel := context.WithTimeout(context.Background(), m.ringTimeout())
-		defer cancel()
-		conn, err := s.client.Request(reqCtx, user)
-		if err != nil {
-			st := StateFailed
-			if reqCtx.Err() == context.DeadlineExceeded {
-				st = StateTimeout
-			}
-			s.setState(st, err.Error())
-			m.fallbackNotify(peerLabel, st)
-			return
+func (m *Manager) beginLocked(sess *session, state State, peer string, peerID int64) *attempt {
+	if old := sess.current; old != nil {
+		if old.ctx.Err() == nil {
+			return nil
 		}
-		m.attachConn(s, conn)
-		s.setState(StateConnected, peerLabel)
-	}()
-	return m.Status(account), nil
+		old.stopASR()
+	}
+	if sess.ctx.Err() != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(sess.ctx)
+	asrCtx, stopASR := context.WithCancel(sess.ctx)
+	active := &attempt{ctx: ctx, cancel: cancel, asrCtx: asrCtx, stopASR: stopASR, state: state, peer: peer, peerID: peerID, startedAt: time.Now(), outgoing: state == StateDialing, seq: uint16(rand.Intn(60000)), timestamp: rand.Uint32()}
+	sess.current = active
+	active.timer = time.AfterFunc(m.ringTimeout(), func() { _ = m.finish(sess, active, StateTimeout, true) })
+	return active
 }
 
-// Answer 接听当前来电。
-func (m *Manager) Answer(ctx context.Context, acc *tgclient.Account, account string) error {
-	s := m.ensureSession(acc, account)
-	s.mu.Lock()
-	in := s.incoming
-	s.mu.Unlock()
-	if in == nil {
-		return fmt.Errorf("账号 %s 当前没有待接听来电", account)
+func (m *Manager) handleUpdate(ctx context.Context, sess *session, update *tg.UpdatePhoneCall) error {
+	if update.PhoneCall == nil {
+		return nil
 	}
-	conn, err := in.Accept(ctx)
-	if err != nil {
-		s.setState(StateFailed, err.Error())
-		return fmt.Errorf("接听失败: %w", err)
+	sess.mu.Lock()
+	if request, ok := update.PhoneCall.(*tg.PhoneCallRequested); ok {
+		active := m.beginLocked(sess, StateRinging, fmt.Sprint(request.AdminID), request.AdminID)
+		if active == nil {
+			sess.mu.Unlock()
+			return nil
+		}
+		active.input = tg.InputPhoneCall{ID: request.ID, AccessHash: request.AccessHash}
+		active.client = calls.NewClient(sess.owner.API(), calls.Options{})
+		active.client.OnIncoming(func(in *calls.IncomingCall) { active.incoming = in })
+		err := active.client.Handle(ctx, update)
+		sess.addEventLocked("incoming", "收到来电")
+		sess.mu.Unlock()
+		if err != nil {
+			_ = m.finish(sess, active, StateFailed, false)
+			return err
+		}
+		if m.cfg.AutoAnswer {
+			go func() {
+				if err := m.answer(active.ctx, sess, active); err != nil && sess.ctx.Err() == nil {
+					m.logger.Warn("自动接听未完成", zap.String("account", sess.account))
+				}
+			}()
+		}
+		return nil
 	}
-	s.mu.Lock()
-	s.incoming = nil
-	s.mu.Unlock()
-	m.attachConn(s, conn)
-	s.setState(StateConnected, "已接听")
+	active := sess.current
+	if active == nil || active.ctx.Err() != nil || active.input.ID != update.PhoneCall.GetID() {
+		sess.mu.Unlock()
+		return nil
+	}
+	state := active.state
+	sess.mu.Unlock()
+	if _, ok := update.PhoneCall.(*tg.PhoneCallDiscarded); ok {
+		terminal := StateEnded
+		if state != StateConnected {
+			terminal = StateDeclined
+		}
+		return m.finish(sess, active, terminal, false)
+	}
+	return active.client.Handle(ctx, update)
+}
+
+type dialInvoker struct {
+	tg.Invoker
+	sess   *session
+	active *attempt
+}
+
+func (dial dialInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+	if err := dial.Invoker.Invoke(ctx, input, output); err != nil {
+		return err
+	}
+	if _, ok := input.(*tg.PhoneRequestCallRequest); ok {
+		if result, ok := output.(*tg.PhonePhoneCall); ok {
+			if waiting, ok := result.PhoneCall.(*tg.PhoneCallWaiting); ok {
+				peer := tg.InputPhoneCall{ID: waiting.ID, AccessHash: waiting.AccessHash}
+				dial.sess.mu.Lock()
+				ended := dial.active.ctx.Err() != nil
+				dial.active.input = peer
+				dial.sess.mu.Unlock()
+				if ended {
+					_ = discard(dial.sess, peer, false)
+				}
+			}
+		}
+	}
 	return nil
 }
 
-// Hangup 挂断当前通话（或拒接来电）。
-func (m *Manager) Hangup(ctx context.Context, acc *tgclient.Account, account string) error {
-	s := m.ensureSession(acc, account)
-	m.flushSegment(s, true)
-	s.mu.Lock()
-	had := s.conn != nil || s.incoming != nil || s.state == StateDialing || s.state == StateConnected || s.state == StateRinging
-	s.conn = nil
-	s.incoming = nil
-	s.mu.Unlock()
-	if !had {
-		s.setState(StateIdle, "")
+func discard(sess *session, peer tg.InputPhoneCall, busy bool) error {
+	ctx, cancel := context.WithTimeout(sess.ctx, 10*time.Second)
+	defer cancel()
+	var reason tg.PhoneCallDiscardReasonClass = &tg.PhoneCallDiscardReasonHangup{}
+	if busy {
+		reason = &tg.PhoneCallDiscardReasonBusy{}
+	}
+	_, err := sess.owner.API().PhoneDiscardCall(ctx, &tg.PhoneDiscardCallRequest{Peer: peer, Reason: reason})
+	if err != nil {
+		return fmt.Errorf("Telegram 挂断请求失败")
+	}
+	return nil
+}
+
+func (m *Manager) finish(sess *session, active *attempt, state State, send bool) error {
+	sess.mu.Lock()
+	if sess.current != active || !activeCall(active.state) || (state == StateTimeout && active.state == StateConnected) {
+		sess.mu.Unlock()
 		return nil
 	}
-	err := s.client.Discard(ctx, calls.DiscardHangup)
-	s.setState(StateEnded, "")
-	return err
+	wasConnected := active.state == StateConnected
+	if state == StateDeclined && wasConnected {
+		state = StateEnded
+	}
+	busy := active.incoming != nil
+	peer, conn := active.input, active.conn
+	active.state = state
+	active.timer.Stop()
+	active.cancel()
+	active.incoming, active.conn, active.pending = nil, nil, nil
+	sess.addEventLocked(string(state), "")
+	sess.mu.Unlock()
+	if conn != nil {
+		go func() {
+			if err := conn.Close(); err != nil {
+				m.logger.Warn("关闭通话媒体失败")
+			}
+		}()
+	}
+	if active.outgoing && !wasConnected && (state == StateTimeout || state == StateFailed || state == StateDeclined) && sess.ctx.Err() == nil {
+		go m.notify(sess.ctx, active.peer, state)
+	}
+	if send && peer.ID != 0 && sess.ctx.Err() == nil {
+		return discard(sess, peer, busy)
+	}
+	return nil
 }
 
-// Status 返回账号通话状态快照。
+func activeCall(state State) bool {
+	return state == StateDialing || state == StateRinging || state == StateConnected
+}
+
+func (m *Manager) Start(ctx context.Context, acc *tgclient.Account, account string, user tg.InputUserClass, peerLabel string, peerID int64) (*Status, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sess := m.lookup(account, acc)
+	if sess == nil || acc == nil || acc.API() == nil {
+		return nil, fmt.Errorf("账号 %s 通话服务尚未就绪", account)
+	}
+	sess.mu.Lock()
+	active := m.beginLocked(sess, StateDialing, peerLabel, peerID)
+	if active == nil {
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("账号 %s 已有通话进行中，先 hangup", account)
+	}
+	active.client = calls.NewClient(tg.NewClient(dialInvoker{acc.API().Invoker(), sess, active}), calls.Options{})
+	sess.addEventLocked("dialing", peerLabel)
+	status := sess.snapshotLocked()
+	sess.mu.Unlock()
+	go func() {
+		if active.ctx.Err() != nil {
+			return
+		}
+		conn, err := active.client.Request(active.ctx, user)
+		if err != nil {
+			_ = m.finish(sess, active, StateFailed, true)
+			return
+		}
+		m.attachConn(sess, active, conn)
+	}()
+	return status, nil
+}
+
+func (m *Manager) Answer(ctx context.Context, acc *tgclient.Account, account string) error {
+	sess := m.lookup(account, acc)
+	if sess == nil {
+		return fmt.Errorf("账号 %s 当前没有待接听来电", account)
+	}
+	sess.mu.Lock()
+	active := sess.current
+	sess.mu.Unlock()
+	return m.answer(ctx, sess, active)
+}
+
+func (m *Manager) answer(ctx context.Context, sess *session, active *attempt) error {
+	sess.mu.Lock()
+	if active == nil || active != sess.current || active.incoming == nil || active.ctx.Err() != nil {
+		sess.mu.Unlock()
+		return fmt.Errorf("账号 %s 当前没有待接听来电", sess.account)
+	}
+	incoming := active.incoming
+	active.incoming = nil
+	sess.mu.Unlock()
+	acceptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(active.ctx, cancel)
+	defer stop()
+	conn, err := incoming.Accept(acceptCtx)
+	if err != nil {
+		_ = m.finish(sess, active, StateFailed, true)
+		return fmt.Errorf("接听失败或来电已结束")
+	}
+	if !m.attachConn(sess, active, conn) {
+		return fmt.Errorf("来电已结束")
+	}
+	return nil
+}
+
+func (m *Manager) Hangup(ctx context.Context, acc *tgclient.Account, account string) error {
+	sess := m.lookup(account, acc)
+	if sess == nil {
+		return nil
+	}
+	sess.mu.Lock()
+	active := sess.current
+	if active == nil || !activeCall(active.state) {
+		if active != nil {
+			active.state = StateIdle
+		}
+		sess.mu.Unlock()
+		return nil
+	}
+	sess.mu.Unlock()
+	return m.finish(sess, active, StateEnded, true)
+}
+
 func (m *Manager) Status(account string) *Status {
-	m.mu.Lock()
-	s, ok := m.sessions[account]
-	m.mu.Unlock()
-	if !ok {
+	sess := m.lookup(account, nil)
+	if sess == nil {
 		return &Status{Account: account, State: StateIdle}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return &Status{
-		Account: account, State: s.state, Peer: s.peer, PeerID: s.peerID,
-		StartedAt: s.startedAt, ConnectedAt: s.connectedAt,
-		Transcripts: append([]Transcript(nil), s.transcripts...),
-		Events:      append([]Event(nil), s.events...),
-	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.snapshotLocked()
 }
 
-func (m *Manager) attachConn(s *session, conn *calls.Conn) {
-	s.mu.Lock()
-	s.conn = conn
-	now := time.Now()
-	s.connectedAt = &now
-	s.inPackets = nil
-	s.segStarted = now
-	s.mu.Unlock()
+func (s *session) snapshotLocked() *Status {
+	status := &Status{Account: s.account, State: StateIdle, Events: append([]Event(nil), s.events...)}
+	if active := s.current; active != nil {
+		started, connected := active.startedAt, active.connectedAt
+		status.State, status.Peer, status.PeerID, status.StartedAt = active.state, active.peer, active.peerID, &started
+		if !connected.IsZero() {
+			status.ConnectedAt = &connected
+		}
+		status.Transcripts = append([]Transcript(nil), active.transcripts...)
+	}
+	return status
+}
+
+func (m *Manager) attachConn(sess *session, active *attempt, conn *calls.Conn) bool {
 	conn.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		if track.Kind() != webrtc.RTPCodecTypeAudio {
+		if track != nil && track.Kind() == webrtc.RTPCodecTypeAudio {
+			go m.readIncoming(sess, active, track)
+		}
+	})
+	conn.OnDisconnected(func() { go m.disconnected(sess, active) })
+	sess.mu.Lock()
+	if sess.current != active || active.ctx.Err() != nil {
+		sess.mu.Unlock()
+		_ = conn.Close()
+		return false
+	}
+	active.conn = conn
+	pending := active.pending
+	active.pending = nil
+	sess.mu.Unlock()
+	if conn.State() == "closed" {
+		m.disconnected(sess, active)
+		return false
+	}
+	conn.OnConnected(func() {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if sess.current != active || active.ctx.Err() != nil || active.state == StateConnected {
 			return
 		}
-		go m.readIncoming(s, track)
+		active.timer.Stop()
+		active.state = StateConnected
+		active.connectedAt = time.Now()
+		sess.addEventLocked("connected", active.peer)
+		go m.segmentTicker(sess, active)
 	})
-	conn.OnDisconnected(func() {
-		m.flushSegment(s, true)
-		s.setState(StateEnded, "媒体连接断开")
-	})
-	go m.segmentTicker(s)
+	for _, update := range pending {
+		if active.ctx.Err() != nil {
+			return false
+		}
+		if err := active.client.HandleSignalingData(active.ctx, update); err != nil {
+			_ = m.finish(sess, active, StateFailed, true)
+			return false
+		}
+	}
+	return active.ctx.Err() == nil
 }
 
-func (m *Manager) segmentTicker(s *session) {
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
-	for range t.C {
-		s.mu.Lock()
-		active := s.state == StateConnected
-		due := time.Since(s.segStarted) >= m.segmentDur() && len(s.inPackets) > 0
-		s.mu.Unlock()
-		if !active {
+func (m *Manager) disconnected(sess *session, active *attempt) {
+	sess.mu.Lock()
+	state := StateEnded
+	if active.state != StateConnected {
+		state = StateFailed
+	}
+	sess.mu.Unlock()
+	_ = m.finish(sess, active, state, true)
+}
+
+func (m *Manager) segmentTicker(sess *session, active *attempt) {
+	ticker := time.NewTicker(min(m.segmentDur(), 30*time.Second))
+	defer ticker.Stop()
+	defer active.stopASR()
+	for {
+		select {
+		case <-active.ctx.Done():
+			m.flushSegment(sess, active)
 			return
-		}
-		if due {
-			m.flushSegment(s, false)
+		case <-ticker.C:
+			m.flushSegment(sess, active)
 		}
 	}
 }
 
-func (m *Manager) readIncoming(s *session, track *webrtc.TrackRemote) {
-	buf := make([]byte, 1500)
-	for {
-		n, _, err := track.Read(buf)
+func (m *Manager) readIncoming(sess *session, active *attempt, track *webrtc.TrackRemote) {
+	stop := context.AfterFunc(active.ctx, func() { _ = track.SetReadDeadline(time.Now()) })
+	defer stop()
+	for active.ctx.Err() == nil {
+		packet, _, err := track.ReadRTP()
 		if err != nil {
 			return
 		}
-		pkt := &rtp.Packet{}
-		if err := pkt.Unmarshal(buf[:n]); err != nil || len(pkt.Payload) == 0 {
+		if len(packet.Payload) == 0 || len(packet.Payload) > 1500 {
 			continue
 		}
-		s.mu.Lock()
-		s.inPackets = append(s.inPackets, append([]byte(nil), pkt.Payload...))
-		s.mu.Unlock()
+		sess.mu.Lock()
+		if active.ctx.Err() == nil && len(active.inPackets) < 1500 {
+			active.inPackets = append(active.inPackets, bytes.Clone(packet.Payload))
+		}
+		sess.mu.Unlock()
 	}
 }
 
-// flushSegment 把已收到的对方语音分段送 ASR，转写后唤醒 Agent。
-func (m *Manager) flushSegment(s *session, final bool) {
-	s.mu.Lock()
-	packets := s.inPackets
-	s.inPackets = nil
-	s.segStarted = time.Now()
-	peer, peerID, account := s.peer, s.peerID, s.account
-	s.mu.Unlock()
-	if len(packets) < 10 { // <0.2s 忽略
+func (m *Manager) flushSegment(sess *session, active *attempt) {
+	sess.mu.Lock()
+	packets := active.inPackets
+	active.inPackets = nil
+	sess.mu.Unlock()
+	if len(packets) < 10 || active.asrCtx.Err() != nil {
 		return
 	}
-	ogg := buildOggOpus(packets)
-	tr, err := m.transcribe(context.Background(), ogg)
-	s.mu.Lock()
-	if err != nil {
-		s.transcripts = append(s.transcripts, Transcript{Time: time.Now(), Error: err.Error()})
-		s.mu.Unlock()
-		m.logger.Warn("通话 ASR 失败", zap.Error(err))
+	ctx, cancel := context.WithTimeout(active.asrCtx, 120*time.Second)
+	defer cancel()
+	result, err := m.transcribe(ctx, buildOggOpus(packets))
+	sess.mu.Lock()
+	if sess.current != active || active.asrCtx.Err() != nil {
+		sess.mu.Unlock()
 		return
 	}
-	text := strings.TrimSpace(tr.Text)
-	if text != "" {
-		s.transcripts = append(s.transcripts, Transcript{Time: time.Now(), Text: text, Backend: tr.Backend})
+	transcript := Transcript{Time: time.Now()}
+	if err != nil || result == nil {
+		transcript.Error = "通话 ASR 失败"
+		m.logger.Warn("通话 ASR 失败", zap.String("account", sess.account))
+	} else {
+		transcript.Text = strings.TrimSpace(result.Text)
+		transcript.Backend = result.Backend
 	}
-	s.mu.Unlock()
-	if text == "" {
-		return
+	if transcript.Text != "" || transcript.Error != "" {
+		if len(active.transcripts) >= 100 {
+			active.transcripts = active.transcripts[1:]
+		}
+		active.transcripts = append(active.transcripts, transcript)
 	}
-	m.logger.Info("通话转写", zap.String("account", account), zap.String("text", text))
-	if m.wake != nil {
-		m.wake.Handle(context.Background(), wake.Event{
-			Account: account, ChatID: peerID, SenderID: peerID, Sender: peer,
-			Text: "[Telegram 通话转写] " + text + "（回复请用 call 工具 speak 播出）",
-		})
+	sess.mu.Unlock()
+	if transcript.Text != "" && m.wake != nil && ctx.Err() == nil {
+		m.wake.Handle(ctx, wake.Event{Account: sess.account, ChatID: active.peerID, SenderID: active.peerID, Sender: active.peer, Text: "[Telegram 通话转写] " + transcript.Text + "（回复请用 call 工具 speak 播出）"})
 	}
 }
 
@@ -370,7 +607,7 @@ func (m *Manager) transcribe(ctx context.Context, ogg []byte) (*asr.Result, erro
 	}
 	tr, err := asr.New(asr.Config{
 		Backend: backend, CLIPath: cfg.ResolveCLIPath(),
-		ModelDir: cfg.ResolveModelDir(m.dataDir), FFmpegPath: cfg.FFmpegPath,
+		ModelDir: cfg.ResolveModelDir(m.dataDir), FFmpegPath: m.ffmpeg(),
 		NumThreads: cfg.NumThreads, APIKey: cfg.APIKey,
 		Endpoint: cfg.Endpoint, Language: cfg.Language,
 	})
@@ -382,24 +619,28 @@ func (m *Manager) transcribe(ctx context.Context, ogg []byte) (*asr.Result, erro
 
 // Speak 把文本（TTS）或音频文件注入当前通话。
 func (m *Manager) Speak(ctx context.Context, account, text, audioPath string) error {
-	m.mu.Lock()
-	s, ok := m.sessions[account]
-	m.mu.Unlock()
-	if !ok {
+	sess := m.lookup(account, nil)
+	if sess == nil {
 		return fmt.Errorf("账号 %s 没有通话", account)
 	}
-	s.mu.Lock()
-	conn, state := s.conn, s.state
-	if s.speaking {
-		s.mu.Unlock()
+	sess.mu.Lock()
+	active := sess.current
+	if active == nil || active.state != StateConnected || active.conn == nil || active.ctx.Err() != nil {
+		sess.mu.Unlock()
+		return fmt.Errorf("通话未接通")
+	}
+	if active.speaking {
+		sess.mu.Unlock()
 		return fmt.Errorf("正在播出上一段语音")
 	}
-	s.speaking = true
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.speaking = false; s.mu.Unlock() }()
-	if conn == nil || state != StateConnected {
-		return fmt.Errorf("通话未接通（当前 %s）", state)
-	}
+	conn := active.conn
+	active.speaking = true
+	sess.mu.Unlock()
+	defer func() { sess.mu.Lock(); active.speaking = false; sess.mu.Unlock() }()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(active.ctx, cancel)
+	defer stop()
 	path := audioPath
 	if text != "" {
 		tmp, err := m.tts(ctx, text)
@@ -417,20 +658,23 @@ func (m *Manager) Speak(ctx context.Context, account, text, audioPath string) er
 		return err
 	}
 	track := conn.AudioTrack()
+	if track == nil {
+		return fmt.Errorf("通话音轨不可用")
+	}
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	for _, p := range packets {
-		s.mu.Lock()
-		s.seq++
-		s.timestamp += 960
-		seq, ts := s.seq, s.timestamp
-		s.mu.Unlock()
-		pkt := &rtp.Packet{
-			Header:  rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: seq, Timestamp: ts, SSRC: conn.AudioSSRC()},
-			Payload: p,
+	for _, payload := range packets {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := track.WriteRTP(pkt); err != nil {
-			return fmt.Errorf("写入通话音频失败: %w", err)
+		if err := active.ctx.Err(); err != nil {
+			return err
+		}
+		active.seq++
+		active.timestamp += 960
+		packet := &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 111, SequenceNumber: active.seq, Timestamp: active.timestamp, SSRC: conn.AudioSSRC()}, Payload: payload}
+		if err := track.WriteRTP(packet); err != nil {
+			return fmt.Errorf("写入通话音频失败")
 		}
 		select {
 		case <-ctx.Done():
@@ -438,9 +682,12 @@ func (m *Manager) Speak(ctx context.Context, account, text, audioPath string) er
 		case <-ticker.C:
 		}
 	}
-	s.mu.Lock()
-	s.addEventLocked("speak", text)
-	s.mu.Unlock()
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if err := active.ctx.Err(); err != nil {
+		return err
+	}
+	sess.addEventLocked("speak", "")
 	return nil
 }
 
@@ -456,66 +703,133 @@ func (m *Manager) ffmpeg() string {
 
 // encodeOpus 用 ffmpeg 把任意音频转成 Ogg Opus 并拆包。
 func (m *Manager) encodeOpus(ctx context.Context, path string) ([][]byte, error) {
-	cmd := exec.CommandContext(ctx, m.ffmpeg(), "-v", "error", "-i", path,
-		"-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k",
-		"-frame_duration", "20", "-f", "ogg", "-")
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg 转 Opus 失败: %v %s", err, strings.TrimSpace(errBuf.String()))
+	if path == "" || (!filepath.IsAbs(path) && !filepath.IsLocal(path)) || strings.HasPrefix(path, "//") || filepath.VolumeName(path) != "" && strings.HasPrefix(filepath.VolumeName(path), `\\`) {
+		return nil, fmt.Errorf("音频路径必须是本地文件路径")
 	}
-	return parseOggOpusPackets(out.Bytes())
+	if parsed, err := url.Parse(path); err == nil && parsed.Scheme != "" && filepath.VolumeName(path) == "" {
+		return nil, fmt.Errorf("音频路径必须是本地文件路径")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("音频文件不可用")
+	}
+	var file *os.File
+	if filepath.IsAbs(path) {
+		file, err = os.Open(path)
+	} else {
+		file, err = os.OpenInRoot(".", path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("打开音频文件失败")
+	}
+	defer file.Close()
+	if opened, err := file.Stat(); err != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
+		return nil, fmt.Errorf("音频文件已变化")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.ffmpeg(), "-nostdin", "-v", "error", "-protocol_whitelist", "pipe", "-i", "pipe:0", "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", "-frame_duration", "20", "-f", "ogg", "pipe:1")
+	cmd.Stdin = file
+	cmd.WaitDelay = 2 * time.Second
+	out := &opusBuffer{}
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("ffmpeg 转 Opus 失败（请检查格式和长度）")
+	}
+	return parseOggOpusPackets(out.data.Bytes())
 }
 
-// tts 把文本合成为音频文件，返回临时文件路径。
+type opusBuffer struct{ data bytes.Buffer }
+
+func (out *opusBuffer) Write(data []byte) (int, error) {
+	if out.data.Len()+len(data) > 16<<20 {
+		return 0, fmt.Errorf("Opus 输出过大")
+	}
+	return out.data.Write(data)
+}
+
+func ttsTemplate(template string) string {
+	return strings.NewReplacer(`"{text}"`, `"${1}"`, `'{text}'`, `"${1}"`, `{text}`, `"${1}"`, `"{out}"`, `"${2}"`, `'{out}'`, `"${2}"`, `{out}`, `"${2}"`).Replace(template)
+}
+
 func (m *Manager) tts(ctx context.Context, text string) (string, error) {
 	dir := filepath.Join(m.dataDir, "call-tts")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", fmt.Errorf("创建 TTS 目录失败")
 	}
-	out := filepath.Join(dir, fmt.Sprintf("tts-%d.mp3", time.Now().UnixNano()))
+	file, err := os.CreateTemp(dir, "tts-*.mp3")
+	if err != nil {
+		return "", fmt.Errorf("创建 TTS 临时文件失败")
+	}
+	out := file.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(out)
+		}
+	}()
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("关闭 TTS 临时文件失败")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	var cmd *exec.Cmd
 	if m.cfg.TTSCommand != "" {
-		line := strings.ReplaceAll(m.cfg.TTSCommand, "{text}", text)
-		line = strings.ReplaceAll(line, "{out}", out)
-		cmd = exec.CommandContext(ctx, "sh", "-c", line)
+		cmd = exec.CommandContext(ctx, "sh", "-c", ttsTemplate(m.cfg.TTSCommand), "tts", text, out)
 	} else {
 		voice := m.cfg.TTSVoice
 		if voice == "" {
 			voice = "zh-CN-XiaoxiaoNeural"
 		}
-		bin, err := exec.LookPath("edge-tts")
+		binary, err := exec.LookPath("edge-tts")
 		if err != nil {
 			return "", fmt.Errorf("未找到 edge-tts，请安装或在配置 call.tts_command 指定 TTS 命令")
 		}
-		cmd = exec.CommandContext(ctx, bin, "--voice", voice, "--text", text, "--write-media", out)
+		cmd = exec.CommandContext(ctx, binary, "--voice", voice, "--text="+text, "--write-media", out)
 	}
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("TTS 失败: %v %s", err, strings.TrimSpace(errBuf.String()))
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("TTS 失败，请检查配置")
 	}
+	info, err := os.Lstat(out)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("TTS 未生成音频文件")
+	}
+	success = true
 	return out, nil
 }
 
-// fallbackNotify 未接听/失败时发 ntfy 紧急推送（配置了才发）。
-func (m *Manager) fallbackNotify(peer string, st State) {
+func (m *Manager) notify(ctx context.Context, peer string, st State) {
 	if m.cfg.NtfyURL == "" || m.cfg.NtfyTopic == "" {
 		return
 	}
-	url := strings.TrimRight(m.cfg.NtfyURL, "/") + "/" + m.cfg.NtfyTopic
+	base, err := url.Parse(m.cfg.NtfyURL)
+	topic := m.cfg.NtfyTopic
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" || base.User != nil || base.Fragment != "" || topic == "." || topic == ".." || strings.ContainsAny(topic, `/\?#%`) {
+		m.logger.Warn("ntfy 配置无效")
+		return
+	}
 	body := fmt.Sprintf("Telegram 通话未接通（%s）：%s，请看手机。", st, peer)
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base.JoinPath(topic).String(), strings.NewReader(body))
 	if err != nil {
+		m.logger.Warn("创建 ntfy 请求失败")
 		return
 	}
 	req.Header.Set("Priority", "5")
 	req.Header.Set("Title", "通话叫醒")
 	resp, err := m.http.Do(req)
 	if err != nil {
-		m.logger.Warn("ntfy 降级推送失败", zap.Error(err))
+		m.logger.Warn("ntfy 降级推送失败")
 		return
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		m.logger.Warn("ntfy 降级推送未成功", zap.Int("status", resp.StatusCode))
+	}
 }

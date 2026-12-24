@@ -315,7 +315,12 @@ func (m *Manager) handleUpdate(ctx context.Context, sess *session, update *tg.Up
 			return nil
 		}
 		active.input = tg.InputPhoneCall{ID: request.ID, AccessHash: request.AccessHash}
-		active.client = calls.NewClient(sess.owner.API(), calls.Options{Logger: newGotdLogger(m.logger)})
+		api := sess.owner.API()
+		var inv tg.Invoker
+		if api != nil {
+			inv = api.Invoker()
+		}
+		active.client = calls.NewClient(tg.NewClient(dialInvoker{inv, sess, active}), calls.Options{Logger: newGotdLogger(m.logger)})
 		active.client.OnIncoming(func(in *calls.IncomingCall) { active.incoming = in })
 		err := active.client.Handle(ctx, update)
 		sess.addEventLocked("incoming", "收到来电")
@@ -357,6 +362,12 @@ type dialInvoker struct {
 }
 
 func (dial dialInvoker) Invoke(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+	switch req := input.(type) {
+	case *tg.PhoneRequestCallRequest:
+		req.Protocol.SetUDPReflector(false)
+	case *tg.PhoneAcceptCallRequest:
+		req.Protocol.SetUDPReflector(false)
+	}
 	if err := dial.Invoker.Invoke(ctx, input, output); err != nil {
 		return err
 	}
